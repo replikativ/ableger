@@ -15,6 +15,7 @@ Processes, memory and files continue in every copy. No sandbox runs between step
 machine is saved before it is returned.
 
 Not done yet: limits on memory, processors and disk; removing machines nobody refers to;
-sharing unchanged memory between machines, each is a full copy; a network.
+a network. Without `:incremental? true`, which needs the gVisor branch `layers/demand-restore`,
+each machine is a full copy.
 
 Tests: `RUNSC_DIR=… JDK=… dev/test.sh` (needs Docker).

@@ -9,7 +9,7 @@
 (def ^:dynamic *root* nil)
 (def ^:dynamic *store* nil)
 (def here (str (.getParentFile (io/file (io/resource "machines/guest.py")))))
-(defn runtime [store] (m/open-runtime {:runsc (System/getenv "RUNSC") :store store :flags ["--ignore-cgroups"]}))
+(defn runtime [store] (m/open-runtime {:runsc (System/getenv "RUNSC") :store store :incremental? (some? (System/getenv "INCREMENTAL")) :flags ["--ignore-cgroups"]}))
 (defn say [& words] (into ["python3" "/t/say.py"] (map str words)))
 (use-fixtures :once
   (fn [f]
@@ -99,3 +99,7 @@
         (is (= #{machine} (m/machines rt)))
         (is (= "3" (out (m/step rt machine {:seed :same :command (say "add" 3)}))))
         (finally (m/close-runtime! rt))))))
+
+(deftest long-chains
+  (let [end (reduce (fn [x _] (let [n (:machine (go x ["add" 1]))] (when (not= x *root*) (m/discard! *rt* x)) n)) *root* (range 40))]
+    (is (= "40" (out (go end ["total"]))) "machines outlive the ones they were made from")))

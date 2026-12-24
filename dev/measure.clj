@@ -1,0 +1,20 @@
+(require (quote clojure.java.shell))
+(require '[machines.gvisor :as m] '[clojure.java.io :as io] '[clojure.string :as str])
+(defn ms [f] (let [t (System/nanoTime) r (f)] [(Math/round (/ (- (System/nanoTime) t) 1e6)) r]))
+(defn mb [rt x] (/ (Math/round (/ (.length (io/file (:machines rt) (:id x) "image" "pages.img")) 104857.6)) 10.0))
+(def rt (m/open-runtime {:runsc "/gvisor/runsc" :store "/tmp/m" :incremental? (some? (System/getenv "INCREMENTAL")) :flags ["--ignore-cgroups"]}))
+(def times (atom {}))
+(alter-var-root #'m/runsc! (fn [f] (fn [rt what & r] (let [[t v] (ms #(apply f rt what r))] (swap! times update what (fnil conj []) t) v))))
+(defn trial [name boot cmd]
+  (reset! times {})
+  (let [[t root] (ms #(m/boot! rt boot))]
+    (println name "boot+freeze" t "ms, frozen" (mb rt root) "MB")
+    (reset! times {})
+    (loop [i 0 x root] (when (< i 8) (let [[t r] (ms #(m/step rt x {:seed :same :command (cmd i)}))] (println "  step" t "ms" (str/trim (subs (:out r) 0 (min 100 (count (:out r))))) (:exit r) (mb rt (:machine r)) "MB") (recur (inc i) (:machine r)))))
+    (println "  " @times)
+    (let [[t rs] (ms #(doall (pmap (fn [i] (m/step rt root {:seed :same :command (cmd i)})) (range 8))))] (println "  8 at the same time" t "ms" (frequencies (map :exit rs))))
+    (println "  all" (count (m/machines rt)) "machines on disk:" (first (clojure.string/split (:out (clojure.java.shell/sh "du" "-sm" "/tmp/m/machines")) #"\t")) "MB") (run! #(m/discard! rt %) (m/machines rt))))
+(doseq [mb [1 64 1024]] (trial (str "python " mb) {:rootfs "/" :command ["python3" "/t/guest.py"] :mounts {"/w/test/machines" "/t"} :env {"MB" mb} :ready ["python3" "/t/say.py" "total"]} (fn [i] ["python3" "/t/say.py" "add" "1"])))
+(trial "jvm datahike" {:rootfs "/" :mounts {"/jdk" "/jdk" "/h" "/h"} :command ["/jdk/bin/java" "-Xmx700m" "--add-modules=jdk.incubator.vector" "--enable-native-access=ALL-UNNAMED" "-cp" "/h/dh/src:/h/dh/classes:/h/dh/resources:/h/jars/*" "clojure.main" "/h/Srv.clj"]
+  :ready ["python3" "/h/ev.py" "1"]} (fn [i] ["python3" "/h/ev.py" (str "(do (d/transact conn [{:n " (- -1 i) " :s \"x\"}]) (d/q (quote [:find (count ?e) . :where [?e :n]]) @conn))")]))
+(m/close-runtime! rt) (shutdown-agents)

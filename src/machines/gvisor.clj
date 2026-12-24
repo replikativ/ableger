@@ -8,6 +8,7 @@
    repeated from the same machine.
 
    Machines have no network. What a command sends to the outside is its output."
+  (:refer-clojure :exclude [bases])
   (:require [clojure.data.json :as json]
             [clojure.java.io :as io]
             [clojure.string :as str])
@@ -64,7 +65,8 @@
 
 (defn open-runtime
   "A runtime that keeps its machines under `:store`. `:runsc` is the path of the program,
-   `:flags` go to every call of it. What an earlier process left unfinished is removed.
+   `:flags` go to every call of it. `:incremental?` saves only memory that a step used; it
+   needs a gVisor with `restore -on-demand` and `checkpoint -incremental`. What an earlier process left unfinished is removed.
    One runtime per store at a time."
   [{:keys [store] :as opts}]
   (let [store (io/file store) machines (io/file store "machines") work (io/file store "work") state (io/file store "state")]
@@ -99,14 +101,34 @@
 
 (defn- sizes [^File dir] (into {} (map (fn [^File f] [(.getName f) (.length f)])) (.listFiles (io/file dir "image"))))
 
+(def ^:private max-bases
+  "A machine that would need more files of earlier ones is saved in full."
+  32)
+
+(defn- link! [^File from ^File to]
+  (Files/createLink (.toPath to) (.toPath from)))
+
+(defn- bases [^File dir] (take-while #(.exists ^File %) (map #(io/file dir "image" (str "base_" % ".img")) (range))))
+
+(defn- link-bases!
+  "Give the machine in `part` the files of `parent` that its memory refers to. They are
+   links, so either machine can be discarded."
+  [parent part]
+  (let [files (vec (bases parent))]
+    (doseq [^File f files] (link! f (io/file part "image" (.getName f))))
+    (link! (io/file parent "image" "pages.img") (io/file part "image" (str "base_" (count files) ".img")))))
+
 (defn- freeze!
   "Freeze the sandbox `id`, which ends it, as a machine. It exists once its directory has
    its name, so an interrupted freeze leaves no machine."
-  [rt id ^File bundle about {:keys [ms] :or {ms 120000}}]
-  (let [part (io/file (:work rt) (str id ".part")) new (str (random-uuid))]
+  [rt id ^File bundle about {:keys [ms ^File parent] :or {ms 120000}}]
+  (let [incremental? (and (:incremental? rt) parent (< (count (bases parent)) max-bases))
+        part (io/file (:work rt) (str id ".part")) new (str (random-uuid))]
     (.mkdirs part)
     (try
-      (runsc! rt "freeze the machine" {:ms ms} "checkpoint" "-image-path" (io/file part "image") id)
+      (apply runsc! rt "freeze the machine" {:ms ms}
+             (concat ["checkpoint"] (when incremental? ["-incremental"]) ["-image-path" (io/file part "image") id]))
+      (when incremental? (link-bases! parent part))
       (io/copy (io/file bundle "config.json") (io/file part "config.json"))
       (spit (io/file part "machine.edn") (pr-str (assoc about :id new :version (:version rt) :files (sizes part))))
       (run-process ["sync" "-f" (str part)] {})
@@ -171,14 +193,16 @@
     (with-sandbox rt
       (fn [id bundle]
         (io/copy (io/file dir "config.json") (io/file bundle "config.json"))
-        (runsc! rt "continue the machine" {:ms 120000} "restore" "-detach" "-bundle" bundle "-image-path" (io/file dir "image") id)
+        (apply runsc! rt "continue the machine" {:ms 120000}
+               (concat ["restore" "-detach"] (when (:incremental? rt) ["-on-demand"])
+                       ["-bundle" bundle "-image-path" (io/file dir "image") id]))
         (when (integer? seed)
           (let [r (exec rt id {:command reseed :env {"SEED" seed}})]
             (when-not (zero? (:exit r)) (throw (ex-info "The machine did not take its seed" {:type ::seed :err (:err r)})))))
         (let [r (exec rt id opts)]
           (when (:timeout? r) (throw (ex-info "The command took too long" {:type ::timeout :out (:out r)})))
           (cond-> (dissoc r :timeout?)
-            keep? (assoc :machine (freeze! rt id bundle {:reseed reseed :parent (:id machine)} {}))))))))
+            keep? (assoc :machine (freeze! rt id bundle {:reseed reseed :parent (:id machine)} {:parent dir}))))))))
 
 (defn machines [rt] (into #{} (map (fn [^File f] {:id (.getName f)})) (.listFiles ^File (:machines rt))))
 
