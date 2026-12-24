@@ -1,0 +1,34 @@
+"""A random walk with a noisy look at each step. The posterior is known exactly."""
+import sys
+sys.path.insert(0, "/guest")
+from machine import flip, normal, observe, perform, run, sample
+
+DATA = [0.8, 1.9, 2.7, 4.1]
+
+
+def walk():
+    x = 0.0
+    for i, y in enumerate(DATA):
+        x = sample(normal(x, 1.0), f"x{i}")
+        observe(normal(x, 0.5), y, f"y{i}")
+    return x
+
+
+def depth():
+    """How deep a recursion went that is seen with noise: its length is random."""
+    def down(n):
+        return down(n + 1) if sample(flip(0.6), f"deeper{n}") else n
+    n = down(0)
+    observe(normal(n, 1.0), 3.0, "seen")
+    return n
+
+
+def likelihood():
+    """A likelihood function: prepares its datum once, then scores any parameter."""
+    y, score = float(sys.argv[2]), None
+    while True:
+        theta = perform("score", score)
+        score = -0.5 * (y - theta) ** 2
+
+
+run({"walk": walk, "depth": depth, "likelihood": likelihood}[sys.argv[1]])

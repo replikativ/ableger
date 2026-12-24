@@ -1,0 +1,199 @@
+(ns machines.effects
+  "Programs in machines whose effects are answered outside.
+
+   A program asks and waits. `start` and `resume` run it to its next question:
+   {:op :args :k}, where `:k` is everything the program will still do. A continuation can be
+   resumed any number of times, each time in a machine of its own.
+
+   A continuation is a sandbox that waits, a frozen machine, or both. A sandbox that waits
+   is the fast form: resuming it costs a message. Resuming a continuation freezes it first,
+   because somebody may resume it again. `{:once? true}` says that nobody will: the sandbox
+   runs on and nothing is frozen.
+
+   Continuations nobody can reach any more give back their sandbox and their files. At most
+   `:max-live` sandboxes run; beyond that, waiting ones are frozen and ended, and continue
+   from there."
+  (:require [clojure.data.json :as json]
+            [machines.gvisor :as gvisor])
+  (:import [java.io ByteArrayOutputStream InputStream OutputStream]
+           [java.lang.ref Cleaner Reference]
+           [java.util LinkedHashMap]
+           [java.util.concurrent Executors ExecutorService ScheduledExecutorService Semaphore ThreadFactory TimeUnit]))
+
+(deftype Continuation [host state])
+
+(def ^:private ^Cleaner cleaner (Cleaner/create))
+
+(defn- daemon ^ThreadFactory [name]
+  (reify ThreadFactory (newThread [_ r] (doto (Thread. ^Runnable r ^String name) (.setDaemon true)))))
+
+(defn open-host
+  "Runs programs on the gVisor runtime `rt`. `:max-live` sandboxes at most (64), `:parallel`
+   of them started or frozen at once (the number of processors)."
+  ([rt] (open-host rt nil))
+  ([rt {:keys [max-live parallel] :or {max-live 64 parallel (.availableProcessors (Runtime/getRuntime))}}]
+   {:rt rt :max-live max-live
+    :slots (Semaphore. max-live true) :starts (Semaphore. parallel true)
+    :short (Object.)
+    :waiting (LinkedHashMap.)                ; states with a sandbox that waits, longest waiting first
+    :counts (atom {:messages 0 :freezes 0 :copies 0 :evictions 0})
+    :threads (Executors/newCachedThreadPool (daemon "machine"))
+    :clock (Executors/newSingleThreadScheduledExecutor (daemon "machine-clock"))}))
+
+(defn counts "What this host has done so far." [host] @(:counts host))
+
+(defn- count! [host k] (swap! (:counts host) update k inc))
+
+(defn close-host! [{:keys [^ExecutorService threads ^ExecutorService clock]}]
+  (.shutdownNow threads) (.shutdownNow clock) nil)
+
+(defn- few-at-once [{:keys [^Semaphore starts]} f]
+  (.acquire starts) (try (f) (finally (.release starts))))
+
+;; A state is an atom {:live sandbox, :machine frozen}. Its monitor orders freezing, taking and ending.
+
+(defn- waits! [{:keys [^LinkedHashMap waiting]} state] (locking waiting (.put waiting state true)))
+(defn- waits-no-more! [{:keys [^LinkedHashMap waiting]} state] (locking waiting (.remove waiting state)))
+
+(defn- end! [{:keys [rt ^Semaphore slots]} live]
+  (try (gvisor/end! rt live) (finally (.release slots))))
+
+(defn- frozen!
+  "The machine of `state`, frozen now if it was not. Nil when it has none and no sandbox."
+  [{:keys [rt] :as host} state]
+  (or (:machine @state)
+      (when-let [live (:live @state)]
+        (let [machine (few-at-once host #(gvisor/freeze-live! rt live))]
+          (count! host :freezes)
+          (swap! state assoc :machine machine)
+          machine))))
+
+(defn- drop! [{:keys [rt] :as host} state]
+  (locking state
+    (waits-no-more! host state)
+    (let [[{:keys [live machine]}] (reset-vals! state nil)]
+      (when live (end! host live))
+      (when machine (gvisor/discard! rt machine)))))
+
+(defn- evict!
+  "Freeze and end the sandbox that has waited longest. Whether there was one."
+  [{:keys [^LinkedHashMap waiting] :as host}]
+  (when-let [state (locking waiting
+                     (when-let [state (first (.keySet waiting))] (.remove waiting state) state))]
+    (locking state
+      (when-let [live (:live @state)]
+        (frozen! host state)
+        (swap! state dissoc :live)
+        (end! host live)
+        (count! host :evictions)))
+    true))
+
+(defn- slot!
+  "Wait for the right to run one more sandbox."
+  [{:keys [^Semaphore slots short] :as host}]
+  (when-not (.tryAcquire slots)
+    (locking short                      ; one at a time makes room, the others get what it frees
+      (when-not (.tryAcquire slots)
+        ;; sandboxes are not memory the collector sees, so tell it that they are short
+        (System/gc)
+        (loop []
+          (when-not (.tryAcquire slots 200 TimeUnit/MILLISECONDS)
+            (evict! host)
+            (recur)))))))
+
+(defn- read-line! [^InputStream in limit]
+  (let [out (ByteArrayOutputStream.) buffer (byte-array 8192)]
+    ;; the program sends one line and waits, so a read never holds more than that line
+    (loop []
+      (let [n (.read in buffer)]
+        (cond
+          (neg? n) nil
+          (< limit (+ (.size out) n)) (throw (ex-info "The program sent too much" {:type ::too-much :limit limit}))
+          :else (do (.write out buffer 0 n)
+                    (if (= 10 (aget buffer (dec n))) (.toString out "UTF-8") (recur))))))))
+
+(defn- question!
+  "Send `answer`, unless the program was just started, and wait for its next question."
+  [{:keys [^ScheduledExecutorService clock ^ExecutorService threads rt] :as host} live answer {:keys [ms limit] :or {ms 60000 limit 1000000}}]
+  (let [late? (atom false) given? (atom false)
+        end-it! #(when (compare-and-set! given? false true) (end! host live))
+        alarm (.schedule clock ^Runnable #(do (reset! late? true) (end-it!)) (long ms) TimeUnit/MILLISECONDS)]
+    (try
+      (when answer
+        (doto ^OutputStream (:in live) (.write (.getBytes (str (json/write-str answer) "\n") "UTF-8")) .flush))
+      (count! host :messages)
+      (let [line (read-line! (:out live) limit)
+            [op & args] (when line (json/read-str line))]
+        (.cancel alarm false)
+        (cond
+          (nil? op) (throw (ex-info "The program ended without an answer" {:type ::ended}))
+          (= "error" op) (throw (ex-info (str "The program failed: " (first args)) {:type ::program :trace (first args)}))
+          (= "return" op) (do (end-it!) {:op op :args (vec args)})
+          (not (compare-and-set! given? false true)) (throw (ex-info "late" {}))
+          :else
+          (let [state (atom {:live live}) k (Continuation. host state)]
+            (waits! host state)
+            (.register cleaner k (fn [] (try (.execute ^ExecutorService threads #(drop! host state))
+                                             (catch java.util.concurrent.RejectedExecutionException _))))
+            {:op op :args (vec args) :k k})))
+      (catch Throwable e
+        (.cancel alarm false)
+        (end-it!)
+        (throw (if @late? (ex-info "The program took too long" {:type ::timeout :ms ms}) e))))))
+
+(defn- with-slot [{:keys [^Semaphore slots] :as host} f]
+  (slot! host)
+  (try (few-at-once host f)
+       (catch Throwable e (.release slots) (throw e))))
+
+(defn start
+  "Start the program `:command`, see `machines.gvisor/boot!`: its first question."
+  [{:keys [rt] :as host} opts]
+  (question! host (with-slot host #(gvisor/start-live! rt opts)) nil opts))
+
+(defn- take!
+  "A sandbox that stands at the continuation: [sandbox copy?]."
+  [{:keys [rt] :as host} state once?]
+  (let [[live machine]
+        (locking state
+          (let [machine (if once? (:machine @state) (frozen! host state)) live (:live @state)]
+            (when-not (or live machine)
+              (throw (ex-info "This continuation was resumed with :once?, or discarded" {:type ::used})))
+            (when live (waits-no-more! host state) (swap! state dissoc :live))
+            [live machine]))]
+    (if live
+      [live (not once?)]
+      (do (count! host :copies)
+          [(with-slot host #(gvisor/continue-live! rt machine)) true]))))
+
+(defn resume
+  "Answer the question that `k` waits with: the next one, or {:op \"return\" :args [value]}.
+   `:once?` promises that `k` is not resumed again. `:seed`, an integer, gives a copy random
+   numbers of its own. `:ms` and `:limit` bound the time and the size of the next question."
+  ([k value] (resume k value nil))
+  ([^Continuation k value {:keys [once? seed] :as opts}]
+   (let [host (.-host k)
+         [live copy?] (take! host (.-state k) once?)]
+     ;; until here its machine must not be collected
+     (Reference/reachabilityFence k)
+     (question! host live (cond-> {:value value} (and seed copy?) (assoc :seed seed)) opts))))
+
+(defn resume-async
+  "`resume` on a thread of the host. Calls `(complete! question)` or `(complete! error true)`."
+  [^Continuation k value opts complete!]
+  (.execute ^ExecutorService (:threads (.-host k))
+            (fn [] (let [[r failed?] (try [(resume k value opts) false] (catch Throwable e [e true]))]
+                     (if failed? (complete! r true) (complete! r)))))
+  nil)
+
+(defn machine
+  "The frozen machine of `k`, which lives as long as `k` can be reached."
+  [^Continuation k]
+  (let [state (.-state k)]
+    (or (try (locking state (frozen! (.-host k) state)) (finally (Reference/reachabilityFence k)))
+        (throw (ex-info "This continuation was resumed with :once?, or discarded" {:type ::used})))))
+
+(defn discard!
+  "Give back what `k` holds now, not when it is collected."
+  [^Continuation k]
+  (drop! (.-host k) (.-state k)))

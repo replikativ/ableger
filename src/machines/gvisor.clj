@@ -119,19 +119,20 @@
     (link! (io/file parent "image" "pages.img") (io/file part "image" (str "base_" (count files) ".img")))))
 
 (defn- freeze!
-  "Freeze the sandbox `id`, which ends it, as a machine. It exists once its directory has
-   its name, so an interrupted freeze leaves no machine."
-  [rt id ^File bundle about {:keys [ms ^File parent] :or {ms 120000}}]
+  "Freeze the sandbox `id` as a machine, which ends it unless `:running?`. The machine
+   exists once its directory has its name, so an interrupted freeze leaves none."
+  [rt id ^File bundle about {:keys [ms ^File parent running?] :or {ms 120000}}]
   (let [incremental? (and (:incremental? rt) parent (< (count (bases parent)) max-bases))
         part (io/file (:work rt) (str id ".part")) new (str (random-uuid))]
     (.mkdirs part)
     (try
       (apply runsc! rt "freeze the machine" {:ms ms}
-             (concat ["checkpoint"] (when incremental? ["-incremental"]) ["-image-path" (io/file part "image") id]))
+             (concat ["checkpoint"] (when incremental? ["-incremental"]) (when running? ["-leave-running"])
+                     ["-image-path" (io/file part "image") id]))
       (when incremental? (link-bases! parent part))
       (io/copy (io/file bundle "config.json") (io/file part "config.json"))
       (spit (io/file part "machine.edn") (pr-str (assoc about :id new :version (:version rt) :files (sizes part))))
-      (run-process ["sync" "-f" (str part)] {})
+      (when-not running? (run-process ["sync" "-f" (str part)] {}))
       (Files/move (.toPath part) (.toPath (io/file (:machines rt) new)) (into-array CopyOption [StandardCopyOption/ATOMIC_MOVE]))
       {:id new}
       (finally (delete-tree! part)))))
@@ -214,3 +215,65 @@
       (Files/move (.toPath dir) (.toPath gone) (into-array CopyOption [StandardCopyOption/ATOMIC_MOVE]))
       (delete-tree! gone))
     nil))
+
+
+;; Live sandboxes: what `machines.effects` keeps between the effects of a program.
+
+(defn- with-channel
+  "Call `(f in out)` with two named pipes in `bundle` for the stdin and stdout of a sandbox.
+   {:in :out}, our ends. `:out` ends when the sandbox does."
+  [^File bundle f]
+  (let [in (io/file bundle "in") out (io/file bundle "out")
+        {:keys [exit err]} (run-process ["mkfifo" (str in) (str out)] {})]
+    (when-not (zero? exit) (throw (ex-info (str "No pipes: " err) {:type ::runtime})))
+    ;; opened for both directions first, so that no single end blocks
+    (with-open [_ (java.io.RandomAccessFile. in "rw") _ (java.io.RandomAccessFile. out "rw")]
+      (let [ours {:in (java.io.FileOutputStream. in) :out (java.io.FileInputStream. out)}]
+        (try (f in out) ours
+             (catch Throwable e (run! #(.close ^java.io.Closeable %) (vals ours)) (throw e)))))))
+
+(defn end!
+  "End a live sandbox."
+  [rt {:keys [id bundle in out]}]
+  (remove-sandbox! rt id)
+  (doseq [^java.io.Closeable c [in out]] (try (.close c) (catch java.io.IOException _)))
+  (delete-tree! bundle))
+
+(defn- live! [rt what bundle-config about parent args]
+  (let [id (str "s" (random-uuid)) bundle (io/file (:work rt) id) log (io/file bundle "log")]
+    (.mkdirs bundle)
+    (try
+      (spit (io/file bundle "config.json") bundle-config)
+      ;; links to the memory it starts from: `parent` may be discarded before this is frozen
+      (when parent
+        (.mkdirs (io/file bundle "parent" "image"))
+        (doseq [^File f (cons (io/file parent "image" "pages.img") (bases parent))]
+          (link! f (io/file bundle "parent" "image" (.getName f)))))
+      (let [channel (with-channel bundle
+                      (fn [in out]
+                        (let [argv (apply runsc (update rt :flags #(into ["--log" (str log)] %)) (concat args ["-detach" "-bundle" bundle id]))
+                              p (-> (ProcessBuilder. ^java.util.List (mapv str argv)) (.redirectInput ^File in) (.redirectOutput ^File out)
+                                    (.redirectError java.lang.ProcessBuilder$Redirect/DISCARD) .start)]
+                          (when-not (.waitFor p 120000 TimeUnit/MILLISECONDS) (.destroyForcibly p) (.waitFor p))
+                          (when-not (zero? (.exitValue p))
+                            (throw (ex-info (str "gVisor could not " what ": " (when (.exists log) (str/trim (slurp log)))) {:type ::runtime :what what}))))))]
+        (merge channel {:id id :bundle bundle :about about :parent (when parent (io/file bundle "parent"))}))
+      (catch Throwable e (remove-sandbox! rt id) (delete-tree! bundle) (throw e)))))
+
+(defn start-live!
+  "Start `:command`, see `boot!`, and keep the sandbox running. We hold its stdin and stdout."
+  [rt opts]
+  (live! rt "start the machine" (json/write-str (bundle-spec opts)) {:reseed (:reseed opts)} nil ["run"]))
+
+(defn continue-live!
+  "A running copy of the frozen `machine`."
+  [rt machine]
+  (let [{:keys [reseed]} (check! rt machine) dir (machine-dir rt machine)]
+    (live! rt "continue the machine" (slurp (io/file dir "config.json")) {:reseed reseed :parent (:id machine)}
+           (when (:incremental? rt) dir)
+           (concat ["restore" "-image-path" (io/file dir "image")] (when (:incremental? rt) ["-on-demand"])))))
+
+(defn freeze-live!
+  "The live sandbox as a machine. The sandbox runs on."
+  [rt {:keys [id bundle about parent]}]
+  (freeze! rt id bundle about {:parent parent :running? true}))

@@ -1,4 +1,0 @@
-import sys
-if len(sys.argv) > 1:
-    with open("/tmp/answer", "w") as f: f.write(sys.argv[1])
-print(open("/tmp/ask").read())
