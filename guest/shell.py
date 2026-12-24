@@ -1,0 +1,97 @@
+"""The first process of a machine that runs commands for a shell outside. Between two
+commands it waits; what they leave running goes on, and is copied with the machine."""
+import base64, os, signal, subprocess, sys, tempfile
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from machine import perform, run
+
+LIMIT = 1_000_000          # bytes kept of each output
+
+
+def signature(path):
+    s = os.lstat(path)
+    return (s.st_size, s.st_mtime_ns, s.st_ino, s.st_mode & 0o111 != 0)
+
+
+def files(root, skip):
+    """The regular files under `root`, {path below it: signature}."""
+    found = {}
+    for directory, names, leaves in os.walk(root):
+        names[:] = [n for n in names if n not in skip and not os.path.islink(os.path.join(directory, n))]
+        for leaf in leaves:
+            path = os.path.join(directory, leaf)
+            if os.path.isfile(path) and not os.path.islink(path):
+                found["/" + os.path.relpath(path, root)] = signature(path)
+    return found
+
+
+def put(root, path, content, executable):
+    target = root + path
+    os.makedirs(os.path.dirname(target), exist_ok=True)
+    new = base64.b64decode(content)
+    try:
+        with open(target, "rb") as f: same = f.read() == new
+    except OSError:
+        same = False
+    if not same:           # the same bytes keep their time, so that a build need not start over
+        with open(target, "wb") as f: f.write(new)
+    if (os.stat(target).st_mode & 0o111 != 0) != executable:
+        os.chmod(target, 0o755 if executable else 0o644)
+
+
+def read_back(f):
+    f.seek(0, os.SEEK_END); size = f.tell(); f.seek(0)
+    text = f.read(LIMIT)
+    return base64.b64encode(text).decode() , size > LIMIT
+
+
+def command(c):
+    root, skip = c["at"], set(c["skip"])
+    for path, (content, executable) in c["put"].items(): put(root, path, content, executable)
+    for path in c["gone"]:
+        try: os.remove(root + path)
+        except OSError: pass
+    os.makedirs(c["dir"], exist_ok=True)
+    before = files(root, skip)
+    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err, tempfile.TemporaryFile() as given:
+        given.write(base64.b64decode(c["in"])); given.seek(0)
+        try:
+            p = subprocess.Popen(c["argv"], cwd=c["dir"], env=c["env"], stdin=given, stdout=out, stderr=err,
+                                 start_new_session=True)
+            try:
+                code = p.wait(c["ms"] / 1000)
+                code = 128 - code if code < 0 else code
+            except subprocess.TimeoutExpired:
+                os.killpg(p.pid, signal.SIGKILL); p.wait(); code = 124
+        except FileNotFoundError:
+            err.write(f"{c['argv'][0]}: command not found\n".encode()); code = 127
+        except PermissionError:
+            err.write(f"{c['argv'][0]}: permission denied\n".encode()); code = 126
+        (o, cut_o), (e, cut_e) = read_back(out), read_back(err)
+    after, changed, left = files(root, skip), {}, []
+    room = c["most"]
+    for path, s in after.items():
+        if before.get(path) != s:
+            if s[0] > room: left.append(path); continue
+            room -= s[0]
+            with open(root + path, "rb") as f: changed[path] = [base64.b64encode(f.read()).decode(), s[3]]
+    return {"exit": code, "out": o, "err": e, "cut": cut_o or cut_e, "changed": changed, "left": left,
+            "gone": [p for p in before if p not in after]}
+
+
+def reap():
+    """Collect what others left behind: this is process 1."""
+    try:
+        while os.waitpid(-1, os.WNOHANG)[0]: pass
+    except ChildProcessError:
+        pass
+
+
+def serve():
+    answer = None
+    while True:
+        c = perform("command", answer)
+        reap()
+        answer = command(c)
+
+
+run(serve)
