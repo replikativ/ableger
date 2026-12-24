@@ -1,0 +1,101 @@
+(ns machines.gvisor-test
+  "The rules of machines, against a real gVisor. Needs RUNSC, and a Python in /."
+  (:require [clojure.java.io :as io] [clojure.string :as str]
+            [clojure.test :refer [deftest is testing use-fixtures]]
+            [machines.gvisor :as m])
+  (:import [java.nio.file Files] [java.nio.file.attribute FileAttribute]))
+
+(def ^:dynamic *rt* nil)
+(def ^:dynamic *root* nil)
+(def ^:dynamic *store* nil)
+(def here (str (.getParentFile (io/file (io/resource "machines/guest.py")))))
+(defn runtime [store] (m/open-runtime {:runsc (System/getenv "RUNSC") :store store :flags ["--ignore-cgroups"]}))
+(defn say [& words] (into ["python3" "/t/say.py"] (map str words)))
+(use-fixtures :once
+  (fn [f]
+    (let [store (str (Files/createTempDirectory "machines" (make-array FileAttribute 0))) rt (runtime store)]
+      (binding [*rt* rt *store* store
+                *root* (m/boot! rt {:rootfs "/" :command ["python3" "/t/guest.py"] :mounts {here "/t"} :env {"MB" 32}
+                                    :ready (say "total") :reseed (say "seed" "$SEED")})]
+        (try (f) (finally (m/close-runtime! rt)))))))
+
+(defn go [machine words & {:as opts}] (m/step *rt* machine (merge {:seed :same :command (apply say words)} opts)))
+(defn out [r] (str/trim (:out r)))
+(defn failure [f] (try (f) nil (catch clojure.lang.ExceptionInfo e (:type (ex-data e)))))
+(defn running [] (count (#'m/sandboxes *rt*)))
+
+(deftest a-machine-never-changes
+  (let [a (go *root* ["add" 1]) b (go *root* ["add" 10]) c (go (:machine a) ["add" 100])]
+    (is (= ["1" "10" "101"] (map out [a b c])))
+    (is (= ["0" "1"] (map #(out (go % ["total"])) [*root* (:machine a)])))
+    (testing "files belong to it"
+      (is (= ["seed" "add"] [(-> (m/step *rt* *root* {:seed 1 :command ["tail" "-1" "/tmp/log"]}) out)
+                             (-> (m/step *rt* (:machine a) {:seed :same :command ["tail" "-1" "/tmp/log"]}) out)])))
+    (is (zero? (running)) "nothing runs between steps")))
+
+(deftest copies-need-a-seed
+  (is (= ::m/seed (failure #(m/step *rt* *root* {:command (say "draw")}))))
+  (let [draw #(out (go *root* ["draw"] :seed %))]
+    (is (= (draw :same) (draw :same)))
+    (is (= (draw 1) (draw 1)))
+    (is (not= (draw 1) (draw 2)))))
+
+(deftest failures-leave-nothing
+  (let [before (m/machines *rt*)]
+    (is (= ::m/timeout (failure #(m/step *rt* *root* {:seed :same :ms 500 :command ["sleep" "60"]}))))
+    (is (= ::m/unknown (failure #(go {:id "nothing"} ["total"]))))
+    (is (= before (m/machines *rt*)))
+    (is (zero? (running))))
+  (testing "a failing command is a result"
+    (let [r (m/step *rt* *root* {:seed :same :command ["sh" "-c" "echo x > /tmp/f; exit 3"]})]
+      (is (= 3 (:exit r)))
+      (is (= "x" (out (m/step *rt* (:machine r) {:seed :same :command ["cat" "/tmp/f"]}))))))
+  (testing "output is bounded"
+    (is (= [1000 true] ((juxt (comp count :out) :cut?)
+                        (m/step *rt* *root* {:seed :same :keep? false :limit 1000 :command ["seq" "100000"]}))))))
+
+(deftest damaged-machines-are-refused
+  (let [{:keys [machine]} (go *root* ["add" 1])
+        f (io/file *store* "machines" (:id machine) "image" "pages.img")]
+    (with-open [r (java.io.RandomAccessFile. f "rw")] (.setLength r 4096))
+    (is (= ::m/damaged (failure #(go machine ["total"]))))))
+
+(deftest at-the-same-time
+  (let [rs (doall (pmap #(out (go *root* ["add" %])) (range 1 13)))]
+    (is (= (map str (range 1 13)) rs))
+    (is (zero? (running)))))
+
+(deftest machines-can-be-discarded
+  (let [a (:machine (go *root* ["add" 5])) b (:machine (go a ["add" 5]))]
+    (m/discard! *rt* a) (m/discard! *rt* a)
+    (is (= "10" (out (go b ["total"]))))
+    (is (= ::m/unknown (failure #(go a ["total"]))))))
+
+(deftest no-way-out
+  (let [sh #(m/step *rt* *root* {:seed :same :keep? false :command ["sh" "-c" %]})]
+    (is (not (zero? (:exit (sh "python3 -c 'import socket;socket.create_connection((\"1.1.1.1\",53),2)'")))))
+    (is (not (zero? (:exit (sh "echo x > /t/x")))) "mounts are read-only")
+    (is (= "65534" (out (sh "id -u"))))
+    (is (not (zero? (:exit (sh "echo x > /etc/x")))))))
+
+(deftest after-a-crash
+  (let [store (str *store* "-crash")
+        cmd ["java" "-cp" (System/getProperty "java.class.path") "clojure.main" "-e"
+             (str "(require 'machines.gvisor-test) (in-ns 'machines.gvisor-test)"
+                  "(let [rt (runtime " (pr-str store) ")]"
+                  " (prn (m/boot! rt {:rootfs \"/\" :command [\"python3\" \"/t/guest.py\"] :mounts {here \"/t\"} :ready (say \"total\")}))"
+                  " (flush) (m/step rt (first (m/machines rt)) {:seed :same :command [\"sleep\" \"600\"] :ms 600000}))")]
+        p (-> (ProcessBuilder. ^java.util.List (assoc cmd 0 (str (System/getProperty "java.home") "/bin/java")))
+              (.redirectErrorStream true) .start)
+        machine (read-string (first (filter #(str/starts-with? % "{:id") (line-seq (io/reader (.getInputStream p))))))]
+    (is (= ::m/in-use (failure #(runtime store))))
+    (Thread/sleep 1500)
+    (.waitFor (.destroyForcibly p))
+    (let [left (count (#'m/sandboxes {:runsc (System/getenv "RUNSC") :state (io/file store "state") :flags ["--ignore-cgroups"]}))
+          rt (runtime store)]
+      (try
+        (is (= 1 left) "the crash left a sandbox")
+        (is (= [] (#'m/sandboxes rt)))
+        (is (= #{machine} (m/machines rt)))
+        (is (= "3" (out (m/step rt machine {:seed :same :command (say "add" 3)}))))
+        (finally (m/close-runtime! rt))))))
