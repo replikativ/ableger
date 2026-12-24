@@ -1,0 +1,7 @@
+FROM debian:trixie-slim
+COPY . /src
+RUN apt-get update && apt-get install -y --no-install-recommends /src/wine-stable-amd64_11.0.0.0~trixie-1_amd64.deb libasound2-plugins xvfb xauth openbox xdotool imagemagick procps python3 mono-mcs libmono-system-windows-forms4.0-cil libmono-system-data4.0-cil gcc-mingw-w64-i686 gcc-mingw-w64-x86-64 fonts-liberation fonts-dejavu-core libfreetype6 libfontconfig1 libxrender1 libxcursor1 libxrandr2 libxi6 libxcomposite1 libxinerama1 libgnutls30 >/dev/null && cp -a /src/x/opt/. /opt/ && rm -rf /var/lib/apt/lists/*
+ENV PATH=/opt/wine-stable/bin:/usr/bin:/bin:/usr/sbin:/sbin HOME=/w WINEPREFIX=/w/p WINEDEBUG=-all WINEARCH=wow64
+RUN mkdir -p /w && chmod 777 /w && cd /w && L="-target:winexe -r:System.Windows.Forms -r:System.Drawing -r:System.Data -r:System.Xml /src/Invoice.cs" && mcs -out:Invoice.exe $L && mcs -platform:x86 -out:Invoice32.exe $L && i686-w64-mingw32-gcc /src/h.c -o h32.exe && x86_64-w64-mingw32-gcc /src/h.c -o h64.exe
+RUN xvfb-run -a sh -c 'WINEDLLOVERRIDES=mshtml= timeout 200 wineboot -i; echo boot $?; wineserver -w; wine msiexec /i "Z:\\src\\npp.8.9.9.1.Installer.x64.msi" /qn; echo npp $?; wineserver -w; timeout 200 wine /src/HeidiSQL_12.23.0.7453_Setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART; echo heidi $?; timeout 8 wine /w/h32.exe | head -2; timeout 8 wine /w/h64.exe | head -2; wineserver -k; true'
+RUN ls /w/p/drive_c/Program*/ ; chmod -R a+rwX /w; rm -rf /src
