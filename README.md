@@ -61,6 +61,16 @@ Whatever a program draws without `sample` belongs to its own law, as in any prop
 a density. That is right for `sample`/`observe` programs, but a core set raises likelihoods
 to powers: there a program must return the same score each time.
 
+## Shell and Dvergr
+
+`machines.shell` runs commands of a directory in a machine that stays: what one command starts is
+there for the next. A session is a value, so going on from an older one is a fork.
+
+`machines.dvergr/runner` is the `:run` of Dvergr's jail settings (dvergr#523). Every world of a
+room has its own session, a fork of the room goes on with a copy, and `session`/`continue!` carry
+programs over to a later Run, next to the checkpoint of its files. Installed packages do not reach
+the machine yet. `experiments/nested` uses this for an inference around agents.
+
 ## gVisor
 
 Released versions work. `:incremental? true` shares unchanged memory between machines and

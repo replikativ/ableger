@@ -4,4 +4,4 @@
            :repl {:extra-deps {nrepl/nrepl {:mvn/version "1.3.1"}}}
            ;; Foerster models from programs in machines. A library of its own once this is published.
            :foerster {:extra-paths ["foerster/src" "foerster/test"]
-                      :extra-deps {org.replikativ/foerster {:git/url "https://github.com/replikativ/foerster.git" :git/sha "94d127aa73c938d71675526c15c67b6ee0f6bdec"}}}}}
+                      :extra-deps {org.replikativ/foerster {:git/url "https://github.com/replikativ/foerster.git" :git/sha "b7f1968c30c1d6cc126090204d53c0ab28860262"}}}}}
