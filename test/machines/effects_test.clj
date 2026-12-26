@@ -14,7 +14,7 @@
       (try (binding [*rt* rt] (f)) (finally (m/close-runtime! rt))))))
 
 (def program {:rootfs "/" :command ["python3" "/test/asks.py"]
-              :mounts {(str (System/getProperty "user.dir") "/guest") "/guest" (str (System/getProperty "user.dir") "/test/machines") "/test"}
+              :mounts {(str (System/getProperty "user.dir") "/resources/machines/guest") "/guest" (str (System/getProperty "user.dir") "/test/machines") "/test"}
               :env {"PYTHONDONTWRITEBYTECODE" 1}})
 
 (defn- kind [f] (try (f) :nothing (catch clojure.lang.ExceptionInfo x (:type (ex-data x)))))

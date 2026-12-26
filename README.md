@@ -6,7 +6,7 @@ answered outside.
 | Layer | Namespace | What it gives |
 |---|---|---|
 | Machines | `machines.gvisor` | Boot, freeze, and run a command in a copy: `machine -> [result machine]` |
-| Effects | `machines.effects`, `guest/machine.py` | A program runs to its next question. What is left of it is a continuation that can be resumed many times |
+| Effects | `machines.effects`, `resources/machines/guest/machine.py` | A program runs to its next question. What is left of it is a continuation that can be resumed many times |
 | Foerster | `machines.foerster` (in `foerster/`) | Such a program is a Foerster model |
 
 Each layer needs only those above it in the table.
@@ -83,7 +83,7 @@ there for the next. A session is a value, so going on from an older one is a for
 room has its own session, a fork of the room goes on with a copy, and `session`/`continue!` carry
 programs over to a later Run, next to the checkpoint of its files. With accounts, `provide-capacity!` makes the memory of a room's machines a
 capacity of the room, `:programs`, with the warnings and limits that Dvergr has for its heap. Programs read the packages that
-Dvergr installed for their project, and cannot list those of others. `keeper` is all of this for an application. `experiments/nested` uses this for an inference around agents.
+Dvergr installed for their project, and cannot list those of others. `open!` is all of this for a server. `experiments/nested` uses this for an inference around agents.
 
 ## gVisor
 

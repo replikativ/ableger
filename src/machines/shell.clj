@@ -34,7 +34,7 @@
 
 (defn open
   "A session with nothing in it. `host` is a `machines.effects` host, `opts` go to
-   `machines.gvisor/boot!`: at least a `:rootfs` with Python and `:mounts` that have `guest/`
+   `machines.gvisor/boot!`: at least a `:rootfs` with Python and `:mounts` that have `resources/machines/guest`
    of this library at /guest."
   [host opts]
   {:k (:k (effects/start host (merge {:command ["python3" "-S" "/guest/shell.py"]

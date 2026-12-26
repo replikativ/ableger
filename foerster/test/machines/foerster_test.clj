@@ -25,7 +25,7 @@
 (def here (System/getProperty "user.dir"))
 (defn program [& arguments]
   (e/start *host* {:rootfs "/" :command (into ["python3" "/test/walk.py"] arguments) :env {"PYTHONDONTWRITEBYTECODE" 1}
-                   :mounts {(str here "/guest") "/guest" (str here "/foerster/test/machines") "/test"}}))
+                   :mounts {(str here "/resources/machines/guest") "/guest" (str here "/foerster/test/machines") "/test"}}))
 
 (defn infer! [method model & args]
   (let [w (sp/world)]

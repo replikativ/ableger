@@ -134,9 +134,38 @@
   (spindel/update-in-world! world place (constantly {:lock (Object.) :session session}))
   nil)
 
-(defn keeper
-  "What lets an application keep the programs of rooms: `:run` answers for a world with the
-   `:run` of jail settings, and `:session` and `:continue!` carry what runs there to another
-   world."
-  [host base]
-  {:run (partial runner host base) :session session :continue! continue!})
+(defn end!
+  "End what the programs of the room of `world` left running, in its forks too."
+  [{:keys [rt]} world]
+  (gvisor/close-account! rt (capacity/account world))
+  nil)
+
+(defn- guest!
+  "The programs of this library that run in machines, in a directory of this host."
+  [directory]
+  (doseq [name ["machine.py" "shell.py"]]
+    (spit (doto (io/file directory name) io/make-parents) (slurp (io/resource (str "machines/guest/" name)))))
+  (str directory))
+
+(defn open!
+  "Let a server keep the programs of its rooms. `:runsc`, `:store` and `:cgroup` are needed, and all
+   options are those of `gvisor/open-runtime`. A room gets 1 GB of memory and two processors by
+   itself. Answers with
+
+     :run        for a world, the `:run` of its jail settings
+     :session    what its programs stand at now
+     :continue!  let those of a world go on from a session
+     :end!       end the programs of its room
+     :memory     bytes that a room without a limit of its own may hold
+     :close!     end all, without arguments"
+  [{:keys [store cgroup runsc] :as opts}]
+  (when-not (and store cgroup runsc)
+    (throw (ex-info "Programs of rooms need :runsc, :store and :cgroup" {:type ::options})))
+  (let [rt (gvisor/open-runtime (-> (merge {:account-memory (* 1024 1048576) :account-cpus 2} opts)
+                                    (update :flags #(into ["--ignore-cgroups"] %))))
+        host (effects/open-host rt)
+        base (shell/base! (io/file store "root") (guest! (io/file store "guest")))]
+    (provide-capacity! host)
+    {:run (partial runner host base) :session session :continue! continue! :end! (partial end! host)
+     :memory (:account-memory rt)
+     :close! (fn [] (capacity/provide! :programs nil) (effects/close-host! host) (gvisor/close-runtime! rt))}))

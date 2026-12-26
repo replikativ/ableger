@@ -16,7 +16,7 @@
           host (effects/open-host rt)]
       (try (binding [*host* host] (f)) (finally (effects/close-host! host) (m/close-runtime! rt))))))
 
-(defn- open [] (shell/open *host* (shell/base! (directory) (str (System/getProperty "user.dir") "/guest"))))
+(defn- open [] (shell/open *host* (shell/base! (directory) (str (System/getProperty "user.dir") "/resources/machines/guest"))))
 (defn- sh [session root command & [opts]]
   (-> (shell/run session (merge {:root root :at "/home/agent" :dir "/home/agent" :env {"PATH" "/usr/local/bin:/usr/bin:/bin"}} opts)
                  ["sh" "-c" command])

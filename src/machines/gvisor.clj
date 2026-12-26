@@ -137,10 +137,11 @@
       (into ["sh" "-c" "echo $$ > \"$0\" && exec \"$@\"" (str (io/file g "cgroup.procs"))] argv))))
 
 (defn killed?
-  "Whether the kernel ended the sandbox `id` because its account was full."
+  "Whether the sandbox `id` was ended because its account was full, or closed."
   [{:keys [groups]} id]
-  (let [f (io/file (or (get @groups id) "/nowhere") "memory.events")]
-    (boolean (and (.exists f) (re-find #"(?m)^oom_kill [1-9]" (slurp f))))))
+  (when-let [^File g (get @groups id)]
+    (let [f (io/file g "memory.events")]
+      (or (not (.exists g)) (boolean (and (.exists f) (re-find #"(?m)^oom_kill [1-9]" (slurp f))))))))
 
 (defn- remove-sandbox! [{:keys [groups] :as rt} id]
   (run-process (runsc rt "delete" "-force" id) {:ms 30000})
