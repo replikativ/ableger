@@ -4,7 +4,7 @@
            :repl {:extra-deps {nrepl/nrepl {:mvn/version "1.3.1"}}}
            ;; Programs of Dvergr rooms, with a Dvergr that has `capacity/provide!`
            :dvergr {:extra-paths ["dvergr/src" "dvergr/test"]
-                    :extra-deps {org.replikativ/dvergr {:git/url "https://github.com/replikativ/dvergr.git" :git/sha "a91220e239d8e80dbcfa70b84c667515c6e23ed1"}}}
+                    :extra-deps {org.replikativ/dvergr {:git/url "https://github.com/replikativ/dvergr.git" :git/sha "c7eb7e1ab19d91e281be583489b7773fc4797bd3"}}}
            ;; Saved machines in any konserve store, such as S3
            :konserve {:extra-paths ["konserve/src" "konserve/test"]
                       :extra-deps {org.replikativ/konserve {:mvn/version "0.9.427"}

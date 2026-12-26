@@ -46,6 +46,12 @@
           (is (= [0 "hello" ""] (sh (:ctx room) "PYTHONPATH=/packages/python python3 -c 'import greet; print(greet.hello())'" {"/packages/python" (str (io/file store "python-1"))})))
           (is (= [1 "" ""] (sh (:ctx room) "touch /packages/python/greet/x 2>/dev/null")))
           (is (not= 0 (first (sh (:ctx room) "ls /installed"))))
+          (testing "and none that it does not ask for any more"
+            (let [node (io/file store "node-1/node_modules") at {"/home/agent/node_modules" (str node)}]
+              (.mkdirs (io/file node "left-pad"))
+              (is (= [0 "left-pad" ""] (sh (:ctx room) "ls node_modules" at)))
+              (is (= [0 "left-pad" ""] (sh (:ctx room) "mkdir -p /home/agent/b; ls node_modules" (assoc at "/home/agent/b/node_modules" (str node)))))
+              (is (= [0 "" ""] (sh (:ctx room) "test ! -e node_modules" nil)) "gone")))
           (is (thrown? clojure.lang.ExceptionInfo (sh (:ctx room) "true" {"/packages/python" "/etc"})))))
       (testing "a command that takes more ends, and the agent can go on"
         (sh (:ctx room) "echo kept > /tmp/state")
@@ -219,6 +225,11 @@ except Exception as x: print(x)\""]
             (is (= 0 (run "python3 -c \"import socket; s=socket.socket(socket.AF_UNIX); s.connect('/tools/proxy'); s.sendall(b'GET /ms HTTP/1.1'+bytes([13,10,13,10])); print(s.recv(99))\"")))
             (is (str/includes? (str out) "404 Not Found"))
             (is (= 124 (run "sleep 60" {:timeout-ms 500})))
+            (capacity/set-limits! room {:program-files (* 50 mb)})
+            (is (= 1 (run "head -c 100000000 /dev/zero > big")) "also when it is done before anybody looks")
+            (is (str/includes? (str out) "more than the 50 MB"))
+            (is (= 0 (run "rm big")))
+            (capacity/set-limits! room {:program-files nil})
             (is (= 1 (run "yes | head -c 300000000; sleep 30")) "one that prints without end is ended")
             (close-gate!)))
         (finally (run! d/close-room! [room other]) (close!))))))

@@ -51,6 +51,21 @@ def link(path, target):
     linked[path] = target
 
 
+def unlink(given, directory):
+    """Take back the packages that a program in `directory` would find before those `given`, or without
+    any: Node looks in every directory above. Those of other projects stay for what still runs there."""
+    nearest = max((len(p) for p in given if os.path.basename(p) == "node_modules"), default=0)
+    for path, target in list(linked.items()):
+        if path in given or len(path) < nearest or not (directory + "/").startswith(os.path.dirname(path).rstrip("/") + "/"): continue
+        del linked[path]
+        if os.path.islink(path) or not os.path.isdir(path): continue
+        for name in os.listdir(path):
+            entry = os.path.join(path, name)
+            if os.path.islink(entry) and os.readlink(entry) == os.path.join(target, name): os.remove(entry)
+        try: os.rmdir(path)
+        except OSError: pass       # something else is there too
+
+
 def read_back(f):
     f.seek(0, os.SEEK_END); size = f.tell(); f.seek(0)
     text = f.read(LIMIT)
@@ -98,6 +113,7 @@ def command(c):
         try: os.remove(root + path)
         except OSError: pass
     os.makedirs(c["dir"], exist_ok=True)
+    unlink(c["links"], c["dir"])
     for path, target in c["links"].items(): link(path, target)
     before = files(root, skip)
     background = None

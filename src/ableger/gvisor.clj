@@ -48,7 +48,7 @@
 (defn- run-process
   "Run argv. {:exit :out :err :cut?}, or :timeout? true once `ms` have passed. Output goes
    to files, because a sandbox may keep the pipes of the command that started it. `:check` is called
-   every second with the bytes of output so far, and throws when there is enough."
+   every second and at the end with the bytes of output so far, and throws when there is enough."
   [argv {:keys [ms limit in check] :or {ms 60000 limit 1000000}}]
   (let [out (File/createTempFile "machine" ".out") err (File/createTempFile "machine" ".err")]
     (try
@@ -58,9 +58,10 @@
                     (if-not check
                       (.waitFor p ms TimeUnit/MILLISECONDS)
                       (loop [left (long ms)]
-                        (or (.waitFor p (min left 1000) TimeUnit/MILLISECONDS)
-                            (do (check (+ (.length out) (.length err)))
-                                (if (< 1000 left) (recur (- left 1000)) false)))))
+                        (let [done? (.waitFor p (min left 1000) TimeUnit/MILLISECONDS)]
+                          ;; also at the end: much is written in a second
+                          (check (+ (.length out) (.length err)))
+                          (cond done? true (< 1000 left) (recur (- left 1000)) :else false))))
                     (catch Throwable t (.destroyForcibly p) (throw t)))]
         (when-not done? (.destroyForcibly p) (.waitFor p))
         (let [read (fn [f] (with-open [s (io/input-stream f)] (read-limited s limit)))
@@ -275,15 +276,15 @@
 (defn- image-files [^File dir] (.listFiles (io/file dir "image")))
 
 (defn- files-of
-  "[account files] of every place that keeps files of a machine."
-  [{:keys [^File machines ^File saved ^File work groups]}]
+  "[account files] of every place that keeps files of a machine, of an account that is `wanted?`."
+  [{:keys [^File machines ^File saved ^File work groups]} wanted?]
   (concat
    (for [^File dir (concat (.listFiles machines) (.listFiles saved))
-         :let [a (try (read-string (slurp (io/file dir "machine.edn"))) (catch java.io.IOException _))] :when a]
+         :let [a (try (read-string (slurp (io/file dir "machine.edn"))) (catch java.io.IOException _))] :when (and a (wanted? (:account a)))]
      [(:account a) (image-files dir)])
    ;; the machine that a sandbox continues from may be discarded already
-   (for [[id ^File g] @groups]
-     [(subs (.getName (.getParentFile g)) 2) (image-files (io/file work id "parent"))])))
+   (for [[id ^File g] @groups :let [account (subs (.getName (.getParentFile g)) 2)] :when (wanted? account)]
+     [account (image-files (io/file work id "parent"))])))
 
 (defn- file-size
   "[identity bytes], nil when it is gone by now."
@@ -292,11 +293,8 @@
          [[dev ino] size])
        (catch java.io.IOException _)))
 
-(defn disk-by-account
-  "{account bytes} on disk now."
-  [rt]
-  (update-vals (reduce (fn [m [account files]] (update m account (fnil into {}) (keep file-size) files)) {} (files-of rt))
-               #(reduce + (vals %))))
+(defn- held-on-disk [rt account]
+  (reduce + (vals (into {} (comp (mapcat peek) (keep file-size)) (files-of rt #{account})))))
 
 (defn limit-disk!
   "Let the machines of `account` take at most `bytes` on disk, nil for the runtime's `:account-disk`."
@@ -304,16 +302,18 @@
   (swap! disk-limits #(if bytes (assoc % account bytes) (dissoc % account)))
   nil)
 
+(defn disk-limit "In bytes, nil for none." [{:keys [disk-limits account-disk]} account] (get @disk-limits account account-disk))
+
 (defn disk
   "What the machines of `account` take on disk now, in bytes: {:held :limit}. Nothing stops a
    freeze at the limit: from there on machines are saved in full, so that they let go of
    the memory of earlier ones, and whoever starts work should not start more."
-  [{:keys [disk-limits account-disk] :as rt} account]
-  (let [limit (get @disk-limits account account-disk)]
-    (cond-> {:held (get (disk-by-account rt) account 0)} limit (assoc :limit limit))))
+  [rt account]
+  (let [limit (disk-limit rt account)]
+    (cond-> {:held (held-on-disk rt account)} limit (assoc :limit limit))))
 
-(defn disk-full? [{:keys [disk-limits account-disk] :as rt} account]
-  (boolean (when-let [limit (and account (get @disk-limits account account-disk))]
+(defn disk-full? [rt account]
+  (boolean (when-let [limit (and account (disk-limit rt account))]
              (<= limit (:held (disk rt account))))))
 
 (defn- freeze!
@@ -481,7 +481,7 @@
 (defn all-files
   "The memory of all machines on this disk."
   [rt]
-  (mapcat (comp seq second) (files-of rt)))
+  (mapcat (comp seq second) (files-of rt (constantly true))))
 
 (defn- link-machine! [^File from ^File to]
   (.mkdirs (io/file to "image"))

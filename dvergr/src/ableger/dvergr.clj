@@ -157,17 +157,18 @@
   "The `:once` of jail settings for `world`."
   [{:keys [rt]} base world]
   (fn [{:keys [binds reads env dir in out err timeout-ms]} argv]
-    (let [turn process/*current-process* ended (promise)
+    (let [turn process/*current-process* ended (promise) account (capacity/account world)
+          ;; as much as its programs may take on disk
+          most (gvisor/disk-limit rt account)
           owner (Files/getAttribute (.toPath (io/file (if-let [[[from]] (seq binds)] from (System/getProperty "java.io.tmpdir")))) "unix:uid" (make-array LinkOption 0))
           work (future (try (gvisor/once! rt {:rootfs (:rootfs base) :mounts (merge (:mounts base) reads) :writes (into {} binds) :env env :cwd dir :uid owner :gid owner
-                                         :command argv :in (input in) :ms (or timeout-ms jail/default-timeout-ms) :account (capacity/account world)
-                                         :most (* 10 1024 1048576)})
+                                         :command argv :in (input in) :ms (or timeout-ms jail/default-timeout-ms) :account account :most most})
                             (finally (deliver ended true))))]
       (loop []
         (let [r (failure #(deref work 100 nil) false)]
           ;; whoever asked removes what it wrote, so it has to be gone then
           (cond (stopped turn) (do (future-cancel work) (deref ended 60000 nil) 130)
-                (= :too-much r) (do (say! err (.getBytes "Ended: this takes more than 10 GB on disk, or prints too much.\n")) 1)
+                (= :too-much r) (do (say! err (.getBytes (str "Ended: this " (when most (str "takes more than the " (quot most 1048576) " MB on disk that this room may use, or ")) "prints too much.\n"))) 1)
                 (nil? r) (recur)
                 (keyword? r) (do (say! err (.getBytes "Ended: the programs of this room may not hold more memory.\n")) 137)
                 :else (do (say! out (.getBytes ^String (:out r) "UTF-8")) (say! err (.getBytes ^String (:err r) "UTF-8"))
