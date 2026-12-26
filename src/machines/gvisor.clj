@@ -155,7 +155,7 @@
 (defn open-runtime
   "A runtime that keeps its machines under `:store`. `:runsc` is the path of the program,
    `:flags` go to every call of it. `:incremental?` saves only memory that a step used; it
-   needs a gVisor with `restore -on-demand` and `checkpoint -incremental`. `:cgroup` is a directory of
+   needs a gVisor with `restore -on-demand` and `checkpoint -incremental -rebase`. `:cgroup` is a directory of
    the kernel's control groups (version 2) that belongs to this runtime alone and has the memory controller;
    it allows accounts, see `limit!`. `:account-memory` is the limit of an account that got none,
    in bytes; without it there is none. `:account-cpus` is how many processors the sandboxes of an account
@@ -231,6 +231,7 @@
     (try
       (apply runsc! rt "freeze the machine" {:ms ms}
              (concat ["checkpoint"] (when incremental? ["-incremental"]) (when running? ["-leave-running"])
+                     (when (and running? (:incremental? rt)) ["-rebase"])
                      ["-image-path" (io/file part "image") id]))
       (when incremental? (link-bases! parent part))
       (io/copy (io/file bundle "config.json") (io/file part "config.json"))
@@ -239,6 +240,14 @@
       (Files/move (.toPath part) (.toPath (io/file (:machines rt) new)) (into-array CopyOption [StandardCopyOption/ATOMIC_MOVE]))
       {:id new}
       (finally (delete-tree! part)))))
+
+(defn- link-parent!
+  "Links in `bundle` to the memory of the machine in `dir`, for a sandbox that continues from it:
+   the machine may be discarded before the sandbox is frozen."
+  [^File bundle dir]
+  (.mkdirs (io/file bundle "parent" "image"))
+  (doseq [^File f (cons (io/file dir "image" "pages.img") (bases dir))]
+    (link! f (io/file bundle "parent" "image" (.getName f)))))
 
 (defn- exec [rt id {:keys [command in ms limit env]}]
   (run-process (apply runsc rt "exec" (concat (mapcat (fn [[k v]] ["-env" (str k "=" v)]) env) [id] command))
@@ -360,11 +369,7 @@
     (.mkdirs bundle)
     (try
       (spit (io/file bundle "config.json") bundle-config)
-      ;; links to the memory it starts from: `parent` may be discarded before this is frozen
-      (when parent
-        (.mkdirs (io/file bundle "parent" "image"))
-        (doseq [^File f (cons (io/file parent "image" "pages.img") (bases parent))]
-          (link! f (io/file bundle "parent" "image" (.getName f)))))
+      (when parent (link-parent! bundle parent))
       (let [channel (with-channel bundle
                       (fn [in out]
                         (let [argv (join-group rt id (:account about)
@@ -375,7 +380,7 @@
                           (when (killed? rt id) (throw (full rt (:account about) false)))
                           (when-not (zero? (.exitValue p))
                             (throw (ex-info (str "gVisor could not " what ": " (when (.exists log) (str/trim (slurp log)))) {:type ::runtime :what what}))))))]
-        (merge channel {:id id :bundle bundle :about about :parent (when parent (io/file bundle "parent"))}))
+        (merge channel {:id id :bundle bundle :about about}))
       (catch Throwable e (remove-sandbox! rt id) (delete-tree! bundle) (throw e)))))
 
 (defn start-live!
@@ -392,6 +397,15 @@
            (concat ["restore" "-image-path" (io/file dir "image")] (when (:incremental? rt) ["-on-demand"])))))
 
 (defn freeze-live!
-  "The live sandbox as a machine. The sandbox runs on."
-  [rt {:keys [id bundle about parent]}]
-  (freeze! rt id bundle about {:parent parent :running? true}))
+  "The live sandbox as a machine. The sandbox runs on, and the next machine shares the memory
+   that does not change until then."
+  [rt {:keys [id ^File bundle about in]}]
+  (locking in
+    (let [parent (io/file bundle "parent") before (io/file bundle "before")]
+      ;; if this fails, it is unknown what the sandbox continues from, and the next machine is saved in full
+      (when (.exists parent) (.renameTo parent before))
+      (try
+        (let [machine (freeze! rt id bundle about {:parent (when (.exists before) before) :running? true})]
+          (when (:incremental? rt) (link-parent! bundle (machine-dir rt machine)))
+          machine)
+        (finally (delete-tree! before))))))

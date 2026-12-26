@@ -136,3 +136,35 @@
 (deftest long-chains
   (let [end (reduce (fn [x _] (let [n (:machine (go x ["add" 1]))] (when (not= x *root*) (m/discard! *rt* x)) n)) *root* (range 40))]
     (is (= "40" (out (go end ["total"]))) "machines outlive the ones they were made from")))
+
+(defn- ask [{:keys [^java.io.OutputStream in ^java.io.InputStream out]} line]
+  (.write in (.getBytes (str line "\n"))) (.flush in)
+  (let [answer (future (loop [sb (StringBuilder.)]
+                         (let [c (.read out)]
+                           (if (or (neg? c) (= c 10)) (str sb) (recur (.append sb (char c)))))))]
+    (deref answer 20000 :no-answer)))
+
+(deftest a-running-machine-freezes-what-changed
+  (let [rt *rt* size #(.length (io/file (:machines rt) (:id %) "image" "pages.img"))
+        live (m/start-live! rt {:rootfs "/" :command ["python3" "/test/keeps.py"] :env {"MB" 64 "PYTHONDONTWRITEBYTECODE" 1} :reseed :same
+                                :mounts {(str (System/getProperty "user.dir") "/test/machines") "/test"}})
+        check (fn [[machine said]]
+                (let [copy (m/continue-live! rt machine)]
+                  (try (is (= said (ask copy "sum")))
+                       ;; a copy goes on by itself, and what it freezes is right as well
+                       (let [said (ask copy "change 77") again (m/freeze-live! rt copy) third (m/continue-live! rt again)]
+                         (try (is (= said (ask third "sum"))) (finally (m/end! rt third) (m/discard! rt again))))
+                       (finally (m/end! rt copy)))))]
+    (try
+      (let [frozen (mapv (fn [i] (let [said (ask live (str "change " (* 2 (inc i)))) machine (m/freeze-live! rt live)]
+                                   (is (= said (ask live "sum")))
+                                   [machine said]))
+                         (range (if (:incremental? rt) 40 4)))]
+        (when (:incremental? rt)
+          (testing "only the first, and one whose chain got too long, have all of the memory"
+            (is (= 2 (count (filter #(< 60e6 (size (first %))) frozen))) (pr-str (map (comp size first) frozen)))))
+        (run! check (if (:incremental? rt) (map frozen [0 1 2 5 17 31 32 33 34 39]) frozen))
+        (testing "a machine that was discarded is not needed"
+          (run! #(m/discard! rt (first %)) (butlast frozen))
+          (check (peek frozen))))
+      (finally (m/end! rt live)))))
