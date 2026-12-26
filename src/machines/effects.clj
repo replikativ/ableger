@@ -197,6 +197,17 @@
     (or (try (locking state (frozen! (.-host k) state)) (finally (Reference/reachabilityFence k)))
         (throw (ex-info "This continuation was resumed with :once?, or discarded" {:type ::used})))))
 
+(defn freeze-soon!
+  "Freeze `k` in the background, so that the next `resume` need not wait for it. For a `k` that is
+   kept while nobody waits, such as between two commands. What fails here fails again for whoever
+   resumes `k`."
+  [^Continuation k]
+  (let [host (.-host k) state (.-state k)]
+    ;; not `k` itself, which may be collected before
+    (try (.execute ^ExecutorService (:threads host) #(try (locking state (frozen! host state)) (catch Exception _)))
+         (catch java.util.concurrent.RejectedExecutionException _))
+    nil))
+
 (defn discard!
   "Give back what `k` holds now, not when it is collected."
   [^Continuation k]

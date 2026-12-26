@@ -6,12 +6,17 @@ private = mmap.mmap(-1, MB << 20, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
 shared = mmap.mmap(-1, 4 << 20)
 f = open("/tmp/keeps", "w+b"); f.truncate(4 << 20); mapped = mmap.mmap(f.fileno(), 4 << 20)
 for i in range(0, len(private), PAGE): private[i:i + 8] = i.to_bytes(8, "little")
+noise = os.open("/tmp/noise", os.O_RDWR | os.O_CREAT); os.write(noise, random.Random(1).randbytes(1 << 20))
 ask, asked = os.pipe(); answer, answered = os.pipe()
 def change(seed, m):
     r = random.Random(seed)
     for _ in range(30):
         at = r.randrange(len(m) // PAGE) * PAGE
         m[at:at + PAGE] = bytes([r.randrange(4)]) * PAGE
+    # the kernel writes too, to memory that was read before
+    for _ in range(10):
+        at = r.randrange(len(m) - 9000)
+        with memoryview(m) as v, v[at:at + 5000] as part: os.preadv(noise, [part], r.randrange(1 << 19))
     at = r.randrange(len(m) // PAGE - 8) * PAGE
     if m is private: m.madvise(mmap.MADV_DONTNEED, at, 8 * PAGE)
 total = lambda: zlib.crc32(private)

@@ -100,6 +100,8 @@
             (:ended :lost)
             (do (tell "Ended: the programs of this room may not hold more memory." (when (and before (not lost?)) " What ran before this command goes on.")) 137)
             (do (spindel/update-in-world! world place assoc :session (:session r))
+                ;; the next command starts from here, and a fork of the room too
+                (effects/freeze-soon! (:k (:session r)))
                 (say! out (:out r)) (say! err (:err r))
                 (when-let [{:keys [process log]} (:background r)]
                   (tell "Runs in the background as process " process ". Its output: machine cat " log ". To end it: machine kill " process))

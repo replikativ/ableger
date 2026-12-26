@@ -40,6 +40,17 @@
       (is (= ::e/used (kind #(e/resume used 1)))))
     (e/close-host! host)))
 
+(deftest freezing-ahead
+  (let [host (e/open-host *rt*) a (e/start host program)]
+    (e/freeze-soon! (:k a))
+    (is (loop [n 200] (cond (= 1 (:freezes (e/counts host))) true (zero? n) false :else (do (Thread/sleep 50) (recur (dec n))))))
+    (is (= [[1] [10]] [(:args (e/resume (:k a) 1)) (:args (e/resume (:k a) 10))]))
+    (is (= 1 (:freezes (e/counts host))) "it was frozen once")
+    (testing "one that is gone is nobody's problem"
+      (e/discard! (:k a))
+      (is (nil? (e/freeze-soon! (:k a)))))
+    (e/close-host! host)))
+
 (deftest copies-draw-their-own-numbers
   (let [host (e/open-host *rt*) a (e/start host program)
         draw #(get-in (e/resume (:k (e/resume (:k a) "random" {:seed %})) "stop") [:args 0 "seen"])]
