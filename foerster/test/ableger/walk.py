@@ -1,7 +1,7 @@
 """A random walk with a noisy look at each step. The posterior is known exactly."""
 import sys
 sys.path.insert(0, "/guest")
-from machine import flip, normal, observe, perform, run, sample
+from machine import factor, flip, normal, observe, perform, run, sample
 
 DATA = [0.8, 1.9, 2.7, 4.1]
 
@@ -36,7 +36,7 @@ def asked():
     x = 0.0
     for i, y in enumerate(DATA):
         x += perform("step", x)
-        observe(normal(x, 0.5), y, f"y{i}")
+        factor(-2 * (y - x) ** 2 - 0.2257913526447274)      # the density of normal(x, 0.5) at y
     return x
 
 

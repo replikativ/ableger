@@ -103,6 +103,22 @@ SMCP3 steps (`:anchors :all :smcp3 {:forward … :backward …}`) rerun the prog
 earliest choice that they change. A core set (`foerster.inference.scmc`) can hold programs as
 data: each is a machine that has prepared its datum and scores one parameter after the other.
 
+Other questions of a program get their answers from functions, which may take a while:
+
+```clojure
+(ableger.foerster/model q {:answers {"attempt" (fn [task] …)}})   ; perform("attempt", task) in the program
+```
+
+So a harness of a language model can be an ordinary program that calls the model with `perform`,
+scores what comes back in its own machine and weighs it with `observe` or `factor`. SMC then
+copies the harness, with all it has by then, where that went well.
+
+Programs in any language can take part: a question is a line of JSON on the standard output, its
+answer a line on the standard input. `dev/epidemic` has one model in Python, Perl and Clojure, and
+with one seed all three give the same numbers. SMC with 50 particles asks 2,500 questions in about ten
+seconds there, and 50 copies of a program with 200 MB hold 1.3 GB. Give the host at least as many
+sandboxes (`:max-live`) as there are particles: with half as many it took ten times as long.
+
 Whatever a program draws without `sample` belongs to its own law, as in any proposal without
 a density. That is right for `sample`/`observe` programs, but a core set raises likelihoods
 to powers: there a program must return the same score each time.

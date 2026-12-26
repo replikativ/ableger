@@ -38,6 +38,7 @@ def run(f):
 # The effects a Foerster program answers.
 def sample(law, id=None): return perform("sample", law, id)
 def observe(law, value, id=None): return perform("observe", law, value, id)
+def factor(log_weight): return perform("factor", log_weight)
 def normal(mean, sd): return ["normal", mean, sd]
 def uniform(low, high): return ["uniform", low, high]
 def flip(p): return ["flip", p]

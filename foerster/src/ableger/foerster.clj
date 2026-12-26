@@ -7,6 +7,7 @@
    that was forked, or a site that was kept, needs a frozen machine."
   (:require [ableger.effects :as effects]
             [org.replikativ.foerster.core :refer [sample observe]]
+            [org.replikativ.foerster.effects :refer [factor]]
             [org.replikativ.foerster.dist :as dist]
             [org.replikativ.spindel.core :as sp :refer [task defeffect]])
   (:import [java.lang.ref WeakReference]))
@@ -59,6 +60,8 @@
           "observe" (let [[l value id] args]
                       (observe (law l) value :id (or id n))
                       (recur (answer q nil opts) (inc n)))
+          "factor" (do (factor (double (first args)) :barrier true)
+                       (recur (answer q nil opts) (inc n)))
           "return" (first args)
           (if-let [f (get answers op)]
             ;; a site of its own: without one, particles that made no choice yet would share an answer
