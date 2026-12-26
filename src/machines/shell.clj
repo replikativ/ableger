@@ -90,10 +90,11 @@
    `:env` are the program's, `:in` its input as bytes, `:ms` how long it may take. `:skip`
    names directories that stay in the machine. `:links` are directories {path target} for the
    program, where `target` is one in the machine that it can only read: what the program writes
-   beside the content stays in the machine. {:exit :out :err :left :session}, output as
+   beside the content stays in the machine. With `:background?` a program that is still running after half
+   a second is left so, and `:background` says which `:process` it is and the `:log` with its output. {:exit :out :err :left :session}, output as
    bytes; `:exit` is 124 for a program that took too long. When this throws, `session` is
    still good."
-  [{:keys [k files] :as session} {:keys [root at dir env in ms skip links seed] :or {ms 600000 skip #{}}} argv]
+  [{:keys [k files] :as session} {:keys [root at dir env in ms skip links background? seed] :or {ms 600000 skip #{}}} argv]
   (let [root (io/file root) here (files-under root skip)
         there (get files at)
         ;; a fork has the same files in another directory: their bytes are compared there
@@ -102,11 +103,12 @@
                        [p [(encode (Files/readAllBytes path)) (executable? path)]]))
         {:keys [op args k]} (effects/resume k {:at at :dir dir :env (into {} env) :argv (vec argv) :ms ms :skip (vec skip)
                                                :in (encode (or in (byte-array 0))) :put put :most (* 64 1024 1024)
-                                               :gone (vec (remove here (keys there))) :links (or links {})}
+                                               :gone (vec (remove here (keys there))) :links (or links {}) :background (boolean background?)}
                                             {:ms (+ ms 60000) :limit (* 128 1024 1024) :seed (or seed (rand-int Integer/MAX_VALUE))})
-        {:strs [exit out err cut changed gone left]} (first args)]
+        {:strs [exit out err cut changed gone left background]} (first args)]
     (when-not (= "command" op) (throw (ex-info "The machine's shell ended" {:type ::ended})))
     (doseq [[p [content run?]] changed] (write! root p content run?))
     (doseq [p gone] (Files/deleteIfExists (inside root p)))
     {:exit exit :out (decode out) :err (decode err) :cut? cut :left left
+     :background (when background {:process (get background "process") :log (get background "log")})
      :session (assoc session :k k :files (assoc files at (files-under root skip)))}))

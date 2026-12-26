@@ -1,6 +1,6 @@
 """The first process of a machine that runs commands for a shell outside. Between two
 commands it waits; what they leave running goes on, and is copied with the machine."""
-import base64, os, shutil, signal, subprocess, sys, tempfile
+import base64, itertools, os, shutil, signal, subprocess, sys, tempfile
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from machine import perform, run
 
@@ -57,6 +57,25 @@ def read_back(f):
     return base64.b64encode(text).decode() , size > LIMIT
 
 
+numbers = itertools.count(1)
+
+
+def in_background(c):
+    """Leave the program running: its process and the file that has its output. One that ends
+    at once has failed or is done, and answers like any other."""
+    log = f"/tmp/background-{next(numbers)}.log"
+    with open(log, "wb") as out:
+        p = subprocess.Popen(c["argv"], cwd=c["dir"], env=c["env"], stdin=subprocess.DEVNULL, stdout=out,
+                             stderr=subprocess.STDOUT, start_new_session=True)
+    try:
+        code = p.wait(0.5)
+    except subprocess.TimeoutExpired:
+        p.returncode = 0       # nobody asks for its end: `reap` collects it
+        return 0, {"process": p.pid, "log": log}
+    with open(log, "rb") as f: shutil.copyfileobj(f, c["err"])
+    return code, None
+
+
 def command(c):
     root, skip = c["at"], set(c["skip"])
     for path, (content, executable) in c["put"].items(): put(root, path, content, executable)
@@ -66,16 +85,20 @@ def command(c):
     os.makedirs(c["dir"], exist_ok=True)
     for path, target in c["links"].items(): link(path, target)
     before = files(root, skip)
+    background = None
     with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err, tempfile.TemporaryFile() as given:
         given.write(base64.b64decode(c["in"])); given.seek(0)
         try:
-            p = subprocess.Popen(c["argv"], cwd=c["dir"], env=c["env"], stdin=given, stdout=out, stderr=err,
-                                 start_new_session=True)
-            try:
-                code = p.wait(c["ms"] / 1000)
-                code = 128 - code if code < 0 else code
-            except subprocess.TimeoutExpired:
-                os.killpg(p.pid, signal.SIGKILL); p.wait(); code = 124
+            if c["background"]:
+                code, background = in_background({**c, "err": err})
+            else:
+                p = subprocess.Popen(c["argv"], cwd=c["dir"], env=c["env"], stdin=given, stdout=out, stderr=err,
+                                     start_new_session=True)
+                try:
+                    code = p.wait(c["ms"] / 1000)
+                except subprocess.TimeoutExpired:
+                    os.killpg(p.pid, signal.SIGKILL); p.wait(); code = 124
+            code = 128 - code if code < 0 else code
         except FileNotFoundError:
             err.write(f"{c['argv'][0]}: command not found\n".encode()); code = 127
         except PermissionError:
@@ -88,7 +111,7 @@ def command(c):
             if s[0] > room: left.append(path); continue
             room -= s[0]
             with open(root + path, "rb") as f: changed[path] = [base64.b64encode(f.read()).decode(), s[3]]
-    return {"exit": code, "out": o, "err": e, "cut": cut_o or cut_e, "changed": changed, "left": left,
+    return {"exit": code, "out": o, "err": e, "cut": cut_o or cut_e, "changed": changed, "left": left, "background": background,
             "gone": [p for p in before if p not in after]}
 
 

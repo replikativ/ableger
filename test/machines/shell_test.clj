@@ -53,3 +53,15 @@
     (is (= "partly\n" (:out (sh s root "echo partly; sleep 60" {:ms 500}))))
     (is (= 127 (:exit (shell/run s {:root root :at "/p" :dir "/p" :env {}} ["/no/such"]))))
     (is (= "x" (:out (sh s root "cat" {:in (.getBytes "x")}))))))
+
+(deftest programs-in-the-background
+  (let [root (directory)
+        s (open)
+        {:keys [exit background session]} (sh s root "echo started; sleep 100" {:background? true})]
+    (is (= 0 exit))
+    (is (= "started\n" (:out (sh session root (str "cat " (:log background))))))
+    (is (= 0 (:exit (sh session root (str "kill -0 " (:process background))))))
+    (is (= 1 (:exit (sh (:session (sh session root (str "kill " (:process background)))) root (str "sleep 0.2; kill -0 " (:process background) " 2>/dev/null")))))
+    (testing "one that fails at once says so"
+      (let [r (sh s root "echo no; exit 3" {:background? true})]
+        (is (= [3 "no\n" nil] ((juxt :exit :err :background) r)))))))

@@ -5,6 +5,9 @@
    there for the next one, and a fork of the room, such as a Run or an attempt of a search,
    goes on with a copy of its own.
 
+   `server &` leaves a program running. The command `machine`, where a host allows it, runs any
+   program of this computer in the machine: `machine ps`, `machine kill 17`, `machine cat /tmp/x`.
+
    What the machines of a room and its forks hold in memory is a capacity of the room,
    `:programs`, next to the heap that its Clojure code keeps (dvergr.room.capacity). The
    kernel holds the limit."
@@ -65,14 +68,17 @@
                  (throw e))))))
 
 (defn- run!*
-  [world open {:keys [binds installed dir env in out err timeout-ms]} argv]
-  (let [[[root at]] binds turn process/*current-process* given (input in)
+  [world open {:keys [binds installed dir env in out err timeout-ms background?]} argv]
+  (let [argv (cond (not= "machine" (first argv)) argv
+                   (next argv) (vec (rest argv))
+                   :else ["sh" "-c" "echo 'Usage: machine <command>, for example machine ps' >&2; exit 2"])
+        [[root at]] binds turn process/*current-process* given (input in)
         lock (lock! world)
         tell (fn [& text] (say! err (.getBytes (str (apply str text) "\n") "UTF-8")))
         ;; a room without programs has no machine: the first command opens the session
         attempt (fn [session argv]
                   (let [work (future (shell/run (or session (open)) {:root root :at at :dir dir :env env :in given
-                                                                     :ms (or timeout-ms jail/default-timeout-ms) :skip jail/build-directories :links (links installed)}
+                                                                     :ms (or timeout-ms jail/default-timeout-ms) :skip jail/build-directories :links (links installed) :background? background?}
                                                 argv))]
                     (loop []
                       (or (failure #(deref work 100 nil))
@@ -95,6 +101,8 @@
             (do (tell "Ended: the programs of this room may not hold more memory." (when (and before (not lost?)) " What ran before this command goes on.")) 137)
             (do (spindel/update-in-world! world place assoc :session (:session r))
                 (say! out (:out r)) (say! err (:err r))
+                (when-let [{:keys [process log]} (:background r)]
+                  (tell "Runs in the background as process " process ". Its output: machine cat " log ". To end it: machine kill " process))
                 (:exit r))))
         (finally (capacity/measured! :programs world))))))
 
