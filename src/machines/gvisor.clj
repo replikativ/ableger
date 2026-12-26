@@ -75,27 +75,34 @@
 (defn- value [^File group file]
   (let [f (io/file group file)] (when (.exists f) (let [s (str/trim (slurp f))] (when-not (= "max" s) (parse-long s))))))
 
-(defn- open-group! ^File [rt account]
+(defn- write-limit! [g memory]
+  (spit (io/file g "memory.swap.max") (if memory "0" "max"))
+  (spit (io/file g "memory.max") (str (or memory "max"))))
+
+(defn- open-group! ^File [{:keys [account-memory] :as rt} account]
   (let [g (group rt account)]
-    (.mkdirs g)
-    (spit (io/file g "cgroup.subtree_control") "+memory")
+    (when (.mkdirs g)
+      (spit (io/file g "cgroup.subtree_control") "+memory")
+      (write-limit! g account-memory))
     g))
 
+(defn account? [rt account] (.exists (group rt account)))
+
 (defn limit!
-  "Let the sandboxes of `account` hold at most `memory` bytes together, nil for any amount. It
-   holds at once for those that run. When they already hold more, the kernel ends some."
-  [rt account memory]
-  (let [g (open-group! rt account)]
-    (spit (io/file g "memory.swap.max") (if memory "0" "max"))
-    (spit (io/file g "memory.max") (str (or memory "max")))
-    nil))
+  "Let the sandboxes of `account` hold at most `memory` bytes together, nil for the runtime's
+   `:account-memory`. It holds at once for those that run. When they already hold more, the
+   kernel ends some."
+  [{:keys [account-memory] :as rt} account memory]
+  (write-limit! (open-group! rt account) (or memory account-memory))
+  nil)
 
 (defn usage
   "What the sandboxes of `account` hold now, in bytes: {:held :limit}, no `:limit` when there is none.
-   Files that a sandbox read or wrote count while the kernel keeps them, and make room when needed."
+   Files that the kernel keeps only for speed, and drops when memory is needed, do not count."
   [rt account]
-  (let [g (group rt account) limit (value g "memory.max")]
-    (cond-> {:held (or (value g "memory.current") 0)} limit (assoc :limit limit))))
+  (let [g (group rt account) limit (value g "memory.max") stat (io/file g "memory.stat")
+        spare (or (when (.exists stat) (some-> (re-find #"(?m)^inactive_file (\d+)" (slurp stat)) second parse-long)) 0)]
+    (cond-> {:held (max 0 (- (or (value g "memory.current") 0) spare))} limit (assoc :limit limit))))
 
 (defn- remove-group! [^File g]
   (when (.exists g)
@@ -110,13 +117,20 @@
     (run! remove-group! (filter #(.isDirectory ^File %) (.listFiles g)))
     (remove-group! g)))
 
+(defn- full
+  "The error of a sandbox that its account had no memory for: before it stood, or `running?`."
+  [rt account running?]
+  (ex-info (if running? "The machine was ended: its account may not hold more memory" "The account has no memory left for a machine")
+           (merge {:type (if running? ::memory ::no-room) :account account} (usage rt account))))
+
 (defn- join-group
   "`argv`, to start in a control group of its own that belongs to `account`."
   [{:keys [groups] :as rt} id account argv]
   (if-not account
     argv
     (let [g (io/file (open-group! rt account) id)]
-      (.mkdirs g)
+      ;; the kernel charges the group itself to the account
+      (when-not (.mkdirs g) (throw (full rt account false)))
       (swap! groups assoc id g)
       (spit (io/file g "memory.oom.group") "1")
       (into ["sh" "-c" "echo $$ > \"$0\" && exec \"$@\"" (str (io/file g "cgroup.procs"))] argv))))
@@ -126,9 +140,6 @@
   [{:keys [groups]} id]
   (let [f (io/file (or (get @groups id) "/nowhere") "memory.events")]
     (boolean (and (.exists f) (re-find #"(?m)^oom_kill [1-9]" (slurp f))))))
-
-(defn- full [rt account]
-  (ex-info "The machine was ended: its account may not hold more memory" (merge {:type ::memory :account account} (usage rt account))))
 
 (defn- remove-sandbox! [{:keys [groups] :as rt} id]
   (run-process (runsc rt "delete" "-force" id) {:ms 30000})
@@ -144,7 +155,8 @@
    `:flags` go to every call of it. `:incremental?` saves only memory that a step used; it
    needs a gVisor with `restore -on-demand` and `checkpoint -incremental`. `:cgroup` is a directory of
    the kernel's control groups (version 2) that belongs to this runtime alone and has the memory controller;
-   it allows accounts, see `limit!`. What an earlier process left unfinished is removed.
+   it allows accounts, see `limit!`. `:account-memory` is the limit of an account that got none,
+   in bytes; without it there is none. What an earlier process left unfinished is removed.
    One runtime per store at a time."
   [{:keys [store cgroup] :as opts}]
   (let [store (io/file store) machines (io/file store "machines") work (io/file store "work") state (io/file store "state")]
@@ -182,7 +194,7 @@
 (defn- with-size
   "`spec` for a sandbox of `account`: programs in it see the limit as the size of the machine."
   [rt account spec]
-  (let [limit (when account (:limit (usage rt account)))]
+  (let [limit (when account (value (open-group! rt account) "memory.max"))]
     (if limit (assoc-in spec [:linux :resources :memory :limit] limit) spec)))
 
 (defn- machine-dir ^File [rt {:keys [id]}] (io/file (:machines rt) id))
@@ -231,7 +243,7 @@
 
 (defn- begin! [rt what id account args]
   (let [r (run-process (join-group rt id account (apply runsc rt args)) {:ms 120000})]
-    (when (killed? rt id) (throw (full rt account)))
+    (when (killed? rt id) (throw (full rt account false)))
     (check-run what r)))
 
 (defn- config-of
@@ -258,7 +270,7 @@
       (begin! rt "start the machine" id account ["run" "-detach" "-bundle" bundle id])
       (let [until (+ (System/currentTimeMillis) ms)]
         (while (and ready (not (zero? (:exit (exec rt id {:command ready :ms 10000})))))
-          (when (killed? rt id) (throw (full rt account)))
+          (when (killed? rt id) (throw (full rt account false)))
           (when (< until (System/currentTimeMillis))
             (throw (ex-info "The machine did not become ready" {:type ::not-ready})))
           (Thread/sleep 100)))
@@ -301,7 +313,7 @@
           (let [r (exec rt id {:command reseed :env {"SEED" seed}})]
             (when-not (zero? (:exit r)) (throw (ex-info "The machine did not take its seed" {:type ::seed :err (:err r)})))))
         (let [r (exec rt id opts)]
-          (when (killed? rt id) (throw (full rt account)))
+          (when (killed? rt id) (throw (full rt account true)))
           (when (:timeout? r) (throw (ex-info "The command took too long" {:type ::timeout :out (:out r)})))
           (cond-> (dissoc r :timeout?)
             keep? (assoc :machine (freeze! rt id bundle {:reseed reseed :account account :parent (:id machine)} {:parent dir}))))))))
@@ -357,7 +369,7 @@
                               p (-> (ProcessBuilder. ^java.util.List (mapv str argv)) (.redirectInput ^File in) (.redirectOutput ^File out)
                                     (.redirectError java.lang.ProcessBuilder$Redirect/DISCARD) .start)]
                           (when-not (.waitFor p 120000 TimeUnit/MILLISECONDS) (.destroyForcibly p) (.waitFor p))
-                          (when (killed? rt id) (throw (full rt (:account about))))
+                          (when (killed? rt id) (throw (full rt (:account about) false)))
                           (when-not (zero? (.exitValue p))
                             (throw (ex-info (str "gVisor could not " what ": " (when (.exists log) (str/trim (slurp log)))) {:type ::runtime :what what}))))))]
         (merge channel {:id id :bundle bundle :about about :parent (when parent (io/file bundle "parent"))}))

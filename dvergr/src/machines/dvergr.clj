@@ -3,22 +3,27 @@
 
    The machine belongs to the world of the room, like its files: what a command starts is
    there for the next one, and a fork of the room, such as a Run or an attempt of a search,
-   goes on with a copy of its own."
+   goes on with a copy of its own.
+
+   What the machines of a room and its forks hold in memory is a capacity of the room,
+   `:programs`, next to the heap that its Clojure code keeps (dvergr.room.capacity). The
+   kernel holds the limit."
   (:require [clojure.java.io :as io]
             [dvergr.agent.process :as process]
             [dvergr.intake.jail :as jail]
+            [dvergr.room.capacity :as capacity]
             [machines.effects :as effects]
+            [machines.gvisor :as gvisor]
             [machines.shell :as shell]
             [org.replikativ.spindel.core :as spindel])
   (:import [java.io ByteArrayOutputStream InputStream OutputStream]))
 
 (def ^:private place [:machines/session])
 
-(defn- session!
-  "The session of `world`, opened by `open` when it and what it was forked from had none.
-   Commands of one world take turns."
-  [world open]
-  (:session (get-in (spindel/update-in-world! world place #(or % {:lock (Object.) :session (delay (open))})) place)))
+(defn- lock!
+  "Commands of one world take turns."
+  [world]
+  (:lock (get-in (spindel/update-in-world! world place #(or % {:lock (Object.)})) place)))
 
 (defn- stopped [turn] (and turn (process/aborted? turn)))
 
@@ -30,35 +35,68 @@
     (let [out (ByteArrayOutputStream.)] (io/copy in out) (.toByteArray out))
     (byte-array 0)))
 
+(defn- failure
+  "What `f` answers, `:ended` when its machine took too much memory, or `:lost` when that has no
+   room to start or was ended before."
+  [f]
+  (try (f) (catch Throwable e
+             (let [e (if (instance? java.util.concurrent.ExecutionException e) (or (ex-cause e) e) e)]
+               (case (:type (ex-data e))
+                 ::gvisor/memory :ended
+                 (::gvisor/no-room ::effects/lost) :lost
+                 (throw e))))))
+
 (defn- run!*
   [world open {:keys [binds reads dir env in out err timeout-ms]} argv]
   (when (seq reads)
     (throw (ex-info "Installed packages do not reach a machine yet" {:type ::packages})))
   (let [[[root at]] binds turn process/*current-process* given (input in)
-        _ (session! world open)
-        lock (:lock (spindel/get-in-world world place))]
+        lock (lock! world)
+        tell (fn [& text] (say! err (.getBytes (str (apply str text) "\n") "UTF-8")))
+        ;; a room without programs has no machine: the first command opens the session
+        attempt (fn [session]
+                  (let [work (future (shell/run (or session (open)) {:root root :at at :dir dir :env env :in given
+                                                                     :ms (or timeout-ms jail/default-timeout-ms) :skip jail/build-directories}
+                                                argv))]
+                    (loop []
+                      (or (failure #(deref work 100 nil))
+                          (if (stopped turn) (do (future-cancel work) ::stopped) (recur))))))]
     (locking lock
-      (let [before (:session (spindel/get-in-world world place))
-            ;; a delay until its first use, so that a room without programs has no machine
-            session (if (delay? before) @before before)
-            work (future (shell/run session {:root root :at at :dir dir :env env :in given
-                                             :ms (or timeout-ms jail/default-timeout-ms) :skip jail/build-directories}
-                                    argv))]
-        (loop []
-          (let [r (deref work 100 nil)]
-            (cond
-              r (do (spindel/update-in-world! world place assoc :session (:session r))
-                    (say! out (:out r)) (say! err (:err r))
-                    (:exit r))
-              ;; what the command did so far is not in the world: the session before it stays
-              (stopped turn) (do (future-cancel work) 130)
-              :else (recur))))))))
+      (try
+        (let [before (:session (spindel/get-in-world world place))
+              r (attempt before)
+              r (if (and before (= :lost r))
+                  (do (tell "The programs that were still running here were ended, because the room is at its memory limit.")
+                      (spindel/update-in-world! world place dissoc :session)
+                      (attempt nil))
+                  r)]
+          ;; what a command did that was stopped is not in the world: the session before it stays
+          (case r
+            ::stopped 130
+            (:ended :lost)
+            (do (tell "Ended: the programs of this room may not hold more memory. What ran before this command goes on.") 137)
+            (do (spindel/update-in-world! world place assoc :session (:session r))
+                (say! out (:out r)) (say! err (:err r))
+                (:exit r))))
+        (finally (capacity/measured! :programs world))))))
 
 (defn runner
   "The `:run` of jail settings for `world`. `host` is a `machines.effects` host, `base` the
    answer of `machines.shell/base!`."
-  [host base world]
-  (partial run!* world #(shell/open host base)))
+  [{:keys [rt] :as host} base world]
+  (let [account (when (:cgroup rt) (capacity/account world))]
+    (partial run!* world #(shell/open host (cond-> base account (assoc :account account))))))
+
+(defn provide-capacity!
+  "Let rooms hold `:programs`, the memory of their machines. The runtime of `host` needs a
+   `:cgroup`, and its `:account-memory` is for rooms without a limit of their own."
+  [{:keys [rt]}]
+  (capacity/provide! :programs
+                     {:usage #(when (gvisor/account? rt %) (gvisor/usage rt %))
+                      :set-limit! #(gvisor/limit! rt %1 %2)
+                      :close! #(gvisor/close-account! rt %)
+                      :name "Memory of programs"
+                      :advice "At the limit, programs that need more are ended. End those you no longer need."}))
 
 (defn register!
   "Let every room run `commands` in a machine of its own. `jail/unregister!` ends that."
@@ -69,7 +107,7 @@
   "What the programs of `world` stand at now, a value, or nil when none ran. It outlives the
    world."
   [world]
-  (let [s (:session (spindel/get-in-world world place))] (when-not (delay? s) s)))
+  (:session (spindel/get-in-world world place)))
 
 (defn continue!
   "Let the programs of `world` go on from `session`, for a world that starts at the files that

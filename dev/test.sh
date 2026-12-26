@@ -4,10 +4,10 @@
 set -e
 cd "$(dirname "$0")/.."
 [ $# = 0 ] && set -- machines.gvisor-test machines.effects-test machines.shell-test
-CP=$(clojure -A:test$ALIASES -Spath)
+CP=${CP:-$(clojure -A:test$ALIASES -Spath)}
 exec docker run --rm --memory "${MEM:-8g}" --cpus 8 --network none \
   --security-opt seccomp=unconfined --security-opt apparmor=unconfined --security-opt systempaths=unconfined \
   --cap-add SYS_ADMIN --cap-add SYS_PTRACE --cap-add NET_ADMIN \
-  -v "$PWD:/w:ro" -v "$HOME/.m2:$HOME/.m2:ro" -v "$HOME/.gitlibs:$HOME/.gitlibs:ro" -v "$RUNSC_DIR:/gvisor:ro" -v "$JDK:/jdk:ro" -v /tmp -w /w \
-  -e RUNSC=/gvisor/runsc ${INCREMENTAL:+-e INCREMENTAL=1} python:3.11-slim sh /w/dev/cgroup.sh /jdk/bin/java -Xmx1g -cp "$CP" clojure.main -e "
+  -v "$PWD:/w:ro" -v "$HOME/.m2:$HOME/.m2:ro" -v "$HOME/.gitlibs:$HOME/.gitlibs:ro" -v "$RUNSC_DIR:/gvisor:ro" -v "$JDK:/jdk:ro" ${MOUNTS:-} -v /tmp -w /w \
+  -e DVERGR_HOME=/tmp/dvergr -e RUNSC=/gvisor/runsc ${INCREMENTAL:+-e INCREMENTAL=1} python:3.11-slim sh /w/dev/cgroup.sh /jdk/bin/java -Xmx1g -Xss8m --add-modules jdk.incubator.vector --enable-native-access=ALL-UNNAMED -cp "$CP" clojure.main -e "
   (let [nss '[$*]] (require 'clojure.test) (run! require nss) (let [r (apply (resolve 'clojure.test/run-tests) nss)] (shutdown-agents) (System/exit (+ (:fail r) (:error r)))))"

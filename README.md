@@ -80,7 +80,8 @@ there for the next. A session is a value, so going on from an older one is a for
 
 `machines.dvergr/runner` is the `:run` of Dvergr's jail settings (dvergr#523). Every world of a
 room has its own session, a fork of the room goes on with a copy, and `session`/`continue!` carry
-programs over to a later Run, next to the checkpoint of its files. Installed packages do not reach
+programs over to a later Run, next to the checkpoint of its files. With accounts, `provide-capacity!` makes the memory of a room's machines a
+capacity of the room, `:programs`, with the warnings and limits that Dvergr has for its heap. Installed packages do not reach
 the machine yet. `experiments/nested` uses this for an inference around agents.
 
 ## gVisor

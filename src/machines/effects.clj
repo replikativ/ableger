@@ -63,6 +63,8 @@
   [{:keys [rt] :as host} state]
   (or (:machine @state)
       (when-let [live (:live @state)]
+        (when (gvisor/killed? rt (:id live))
+          (throw (ex-info "The program was ended while it waited: its account was full" {:type ::lost})))
         (let [machine (few-at-once host #(gvisor/freeze-live! rt live))]
           (count! host :freezes)
           (swap! state assoc :machine machine)
@@ -82,7 +84,7 @@
                      (when-let [state (first (.keySet waiting))] (.remove waiting state) state))]
     (locking state
       (when-let [live (:live @state)]
-        (frozen! host state)
+        (try (frozen! host state) (catch clojure.lang.ExceptionInfo e (when-not (= ::lost (:type (ex-data e))) (throw e))))
         (swap! state dissoc :live)
         (end! host live)
         (count! host :evictions)))
