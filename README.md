@@ -32,6 +32,7 @@ With `:cgroup`, a directory of control groups that belongs to the runtime, machi
 (m/usage rt "room-7")                ; {:held … :limit …}
 ```
 
+`:account-memory` and `:account-cpus` of the runtime are what an account gets by itself.
 The kernel holds the limit for all sandboxes of the account together. A sandbox that takes more is
 ended with `:machines.gvisor/memory`, and the machine it was copied from can go on. Programs see the
 limit as the memory of their computer.
@@ -81,8 +82,8 @@ there for the next. A session is a value, so going on from an older one is a for
 `machines.dvergr/runner` is the `:run` of Dvergr's jail settings (dvergr#523). Every world of a
 room has its own session, a fork of the room goes on with a copy, and `session`/`continue!` carry
 programs over to a later Run, next to the checkpoint of its files. With accounts, `provide-capacity!` makes the memory of a room's machines a
-capacity of the room, `:programs`, with the warnings and limits that Dvergr has for its heap. Installed packages do not reach
-the machine yet. `experiments/nested` uses this for an inference around agents.
+capacity of the room, `:programs`, with the warnings and limits that Dvergr has for its heap. Programs read the packages that
+Dvergr installed for their project, and cannot list those of others. `keeper` is all of this for an application. `experiments/nested` uses this for an inference around agents.
 
 ## gVisor
 
@@ -96,7 +97,8 @@ loads it when it is used; it needs the gVisor branch `layers/demand-restore`.
 - Random numbers a program draws by itself are not part of the inference. `:seed` gives a
   copy numbers of its own (Python's `random` only).
 - What a program prints is dropped.
-- No limits on processors and disk yet, and no network.
+- No network. What programs write counts as their memory, but frozen machines take disk space
+  that nothing limits yet.
 - `m/step` results stay until they are discarded.
 
 Tests: `RUNSC_DIR=… JDK=… dev/test.sh`, and `ALIASES=:foerster dev/test.sh machines.foerster-test`

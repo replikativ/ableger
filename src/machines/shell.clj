@@ -88,10 +88,12 @@
   "Run `argv` in the machine of `session`, after the files of the directory `:root` on this
    host, which are at `:at` there, and bring back what it changes among them. `:dir` and
    `:env` are the program's, `:in` its input as bytes, `:ms` how long it may take. `:skip`
-   names directories that stay in the machine. {:exit :out :err :left :session}, output as
+   names directories that stay in the machine. `:links` are directories {path target} for the
+   program, where `target` is one in the machine that it can only read: what the program writes
+   beside the content stays in the machine. {:exit :out :err :left :session}, output as
    bytes; `:exit` is 124 for a program that took too long. When this throws, `session` is
    still good."
-  [{:keys [k files] :as session} {:keys [root at dir env in ms skip seed] :or {ms 600000 skip #{}}} argv]
+  [{:keys [k files] :as session} {:keys [root at dir env in ms skip links seed] :or {ms 600000 skip #{}}} argv]
   (let [root (io/file root) here (files-under root skip)
         there (get files at)
         ;; a fork has the same files in another directory: their bytes are compared there
@@ -100,7 +102,7 @@
                        [p [(encode (Files/readAllBytes path)) (executable? path)]]))
         {:keys [op args k]} (effects/resume k {:at at :dir dir :env (into {} env) :argv (vec argv) :ms ms :skip (vec skip)
                                                :in (encode (or in (byte-array 0))) :put put :most (* 64 1024 1024)
-                                               :gone (vec (remove here (keys there)))}
+                                               :gone (vec (remove here (keys there))) :links (or links {})}
                                             {:ms (+ ms 60000) :limit (* 128 1024 1024) :seed (or seed (rand-int Integer/MAX_VALUE))})
         {:strs [exit out err cut changed gone left]} (first args)]
     (when-not (= "command" op) (throw (ex-info "The machine's shell ended" {:type ::ended})))

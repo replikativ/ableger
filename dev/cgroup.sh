@@ -6,6 +6,6 @@ mount -o remount,rw $C
 mkdir -p $C/main $C/machines
 # the `cat` in this line is over before it could move
 for p in $(cat $C/cgroup.procs); do echo "$p" > $C/main/cgroup.procs || true; done 2>/dev/null
-echo +memory > $C/cgroup.subtree_control
+echo +memory +cpu > $C/cgroup.subtree_control
 export CGROUP=$C/machines
 exec "$@"

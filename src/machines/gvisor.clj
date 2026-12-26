@@ -79,9 +79,10 @@
   (spit (io/file g "memory.swap.max") (if memory "0" "max"))
   (spit (io/file g "memory.max") (str (or memory "max"))))
 
-(defn- open-group! ^File [{:keys [account-memory] :as rt} account]
+(defn- open-group! ^File [{:keys [account-memory account-cpus] :as rt} account]
   (let [g (group rt account)]
     (when (.mkdirs g)
+      (when account-cpus (spit (io/file g "cpu.max") (str (long (* 100000 account-cpus)) " 100000")))
       (spit (io/file g "cgroup.subtree_control") "+memory")
       (write-limit! g account-memory))
     g))
@@ -156,7 +157,8 @@
    needs a gVisor with `restore -on-demand` and `checkpoint -incremental`. `:cgroup` is a directory of
    the kernel's control groups (version 2) that belongs to this runtime alone and has the memory controller;
    it allows accounts, see `limit!`. `:account-memory` is the limit of an account that got none,
-   in bytes; without it there is none. What an earlier process left unfinished is removed.
+   in bytes; without it there is none. `:account-cpus` is how many processors the sandboxes of an account
+   may use together, which needs the cpu controller. What an earlier process left unfinished is removed.
    One runtime per store at a time."
   [{:keys [store cgroup] :as opts}]
   (let [store (io/file store) machines (io/file store "machines") work (io/file store "work") state (io/file store "state")]
@@ -171,7 +173,7 @@
         (when cgroup
           (doseq [^File g (.listFiles (io/file cgroup)) :when (str/starts-with? (.getName g) "a-")]
             (close-account! rt (subs (.getName g) 2)))
-          (spit (io/file cgroup "cgroup.subtree_control") "+memory"))
+          (spit (io/file cgroup "cgroup.subtree_control") (if (:account-cpus opts) "+memory +cpu" "+memory")))
         (assoc rt :version version)))))
 
 (defn close-runtime! [rt]

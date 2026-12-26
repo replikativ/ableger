@@ -1,6 +1,6 @@
 """The first process of a machine that runs commands for a shell outside. Between two
 commands it waits; what they leave running goes on, and is copied with the machine."""
-import base64, os, signal, subprocess, sys, tempfile
+import base64, os, shutil, signal, subprocess, sys, tempfile
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from machine import perform, run
 
@@ -38,6 +38,19 @@ def put(root, path, content, executable):
         os.chmod(target, 0o755 if executable else 0o644)
 
 
+linked = {}                # {path: target}, as this machine has them
+
+
+def link(path, target):
+    """Make `path` a directory with a link to each entry of `target`."""
+    if linked.get(path) == target and os.path.isdir(path): return
+    if os.path.islink(path) or os.path.isfile(path): os.remove(path)
+    shutil.rmtree(path, ignore_errors=True)
+    os.makedirs(path, exist_ok=True)
+    for name in os.listdir(target): os.symlink(os.path.join(target, name), os.path.join(path, name))
+    linked[path] = target
+
+
 def read_back(f):
     f.seek(0, os.SEEK_END); size = f.tell(); f.seek(0)
     text = f.read(LIMIT)
@@ -51,6 +64,7 @@ def command(c):
         try: os.remove(root + path)
         except OSError: pass
     os.makedirs(c["dir"], exist_ok=True)
+    for path, target in c["links"].items(): link(path, target)
     before = files(root, skip)
     with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err, tempfile.TemporaryFile() as given:
         given.write(base64.b64decode(c["in"])); given.seek(0)

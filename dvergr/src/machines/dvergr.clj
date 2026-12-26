@@ -12,13 +12,31 @@
             [dvergr.agent.process :as process]
             [dvergr.intake.jail :as jail]
             [dvergr.room.capacity :as capacity]
+            [dvergr.substrate.paths :as paths]
             [machines.effects :as effects]
             [machines.gvisor :as gvisor]
             [machines.shell :as shell]
             [org.replikativ.spindel.core :as spindel])
-  (:import [java.io ByteArrayOutputStream InputStream OutputStream]))
+  (:import [java.io ByteArrayOutputStream File InputStream OutputStream]))
 
 (def ^:private place [:machines/session])
+
+(def ^:private packages-at "/installed")
+
+(defn- packages ^File [] (doto (io/file (str (paths/path "packages"))) .mkdirs))
+
+(defn- with-packages
+  "`base` with what is installed for any room. A program can enter the directories that it is
+   told, and cannot list the others: their names are digests of what a project asks for."
+  [base]
+  (assoc-in base [:mounts (str (doto (packages) (.setReadable false false) (.setReadable true true) (.setExecutable true false)))] packages-at))
+
+(defn- links [installed]
+  (update-vals installed
+               #(let [path (.normalize (.toPath (io/file %))) store (.toPath (packages))]
+                  (when-not (.startsWith path store)
+                    (throw (ex-info "These packages are not where the machine finds them" {:type ::packages :directory %})))
+                  (str packages-at "/" (.relativize store path)))))
 
 (defn- lock!
   "Commands of one world take turns."
@@ -47,16 +65,14 @@
                  (throw e))))))
 
 (defn- run!*
-  [world open {:keys [binds reads dir env in out err timeout-ms]} argv]
-  (when (seq reads)
-    (throw (ex-info "Installed packages do not reach a machine yet" {:type ::packages})))
+  [world open {:keys [binds installed dir env in out err timeout-ms]} argv]
   (let [[[root at]] binds turn process/*current-process* given (input in)
         lock (lock! world)
         tell (fn [& text] (say! err (.getBytes (str (apply str text) "\n") "UTF-8")))
         ;; a room without programs has no machine: the first command opens the session
-        attempt (fn [session]
+        attempt (fn [session argv]
                   (let [work (future (shell/run (or session (open)) {:root root :at at :dir dir :env env :in given
-                                                                     :ms (or timeout-ms jail/default-timeout-ms) :skip jail/build-directories}
+                                                                     :ms (or timeout-ms jail/default-timeout-ms) :skip jail/build-directories :links (links installed)}
                                                 argv))]
                     (loop []
                       (or (failure #(deref work 100 nil))
@@ -64,17 +80,19 @@
     (locking lock
       (try
         (let [before (:session (spindel/get-in-world world place))
-              r (attempt before)
-              r (if (and before (= :lost r))
+              r (attempt before argv)
+              ;; what ran before may itself no longer fit, when the limit was lowered: then no command would
+              lost? (and before (or (= :lost r) (and (= :ended r) (#{:ended :lost} (attempt before ["true"])))))
+              r (if lost?
                   (do (tell "The programs that were still running here were ended, because the room is at its memory limit.")
                       (spindel/update-in-world! world place dissoc :session)
-                      (attempt nil))
+                      (attempt nil argv))
                   r)]
           ;; what a command did that was stopped is not in the world: the session before it stays
           (case r
             ::stopped 130
             (:ended :lost)
-            (do (tell "Ended: the programs of this room may not hold more memory. What ran before this command goes on.") 137)
+            (do (tell "Ended: the programs of this room may not hold more memory." (when (and before (not lost?)) " What ran before this command goes on.")) 137)
             (do (spindel/update-in-world! world place assoc :session (:session r))
                 (say! out (:out r)) (say! err (:err r))
                 (:exit r))))
@@ -85,7 +103,7 @@
    answer of `machines.shell/base!`."
   [{:keys [rt] :as host} base world]
   (let [account (when (:cgroup rt) (capacity/account world))]
-    (partial run!* world #(shell/open host (cond-> base account (assoc :account account))))))
+    (partial run!* world #(shell/open host (cond-> (with-packages base) account (assoc :account account))))))
 
 (defn provide-capacity!
   "Let rooms hold `:programs`, the memory of their machines. The runtime of `host` needs a
@@ -115,3 +133,10 @@
   [world session]
   (spindel/update-in-world! world place (constantly {:lock (Object.) :session session}))
   nil)
+
+(defn keeper
+  "What lets an application keep the programs of rooms: `:run` answers for a world with the
+   `:run` of jail settings, and `:session` and `:continue!` carry what runs there to another
+   world."
+  [host base]
+  {:run (partial runner host base) :session session :continue! continue!})
