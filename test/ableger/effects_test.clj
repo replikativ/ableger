@@ -1,7 +1,7 @@
-(ns machines.effects-test
+(ns ableger.effects-test
   (:require [clojure.test :refer [deftest is testing use-fixtures]]
-            [machines.effects :as e]
-            [machines.gvisor :as m])
+            [ableger.effects :as e]
+            [ableger.gvisor :as m])
   (:import [java.nio.file Files]
            [java.nio.file.attribute FileAttribute]))
 
@@ -14,7 +14,7 @@
       (try (binding [*rt* rt] (f)) (finally (m/close-runtime! rt))))))
 
 (def program {:rootfs "/" :command ["python3" "/test/asks.py"]
-              :mounts {(str (System/getProperty "user.dir") "/resources/machines/guest") "/guest" (str (System/getProperty "user.dir") "/test/machines") "/test"}
+              :mounts {(str (System/getProperty "user.dir") "/resources/ableger/guest") "/guest" (str (System/getProperty "user.dir") "/test/ableger") "/test"}
               :env {"PYTHONDONTWRITEBYTECODE" 1}})
 
 (defn- kind [f] (try (f) :nothing (catch clojure.lang.ExceptionInfo x (:type (ex-data x)))))

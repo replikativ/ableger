@@ -3,7 +3,7 @@
 # Arguments: test namespaces. ALIASES adds deps aliases, INCREMENTAL=1 needs a gVisor with incremental checkpoints.
 set -e
 cd "$(dirname "$0")/.."
-[ $# = 0 ] && set -- machines.gvisor-test machines.effects-test machines.shell-test
+[ $# = 0 ] && set -- ableger.gvisor-test ableger.effects-test ableger.shell-test
 CP=${CP:-$(clojure -A:test$ALIASES -Spath)}
 exec docker run --rm --memory "${MEM:-8g}" --cpus 8 --network none \
   --security-opt seccomp=unconfined --security-opt apparmor=unconfined --security-opt systempaths=unconfined \

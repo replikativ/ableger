@@ -1,14 +1,14 @@
-(ns machines.gvisor-test
+(ns ableger.gvisor-test
   "The rules of machines, against a real gVisor. Needs RUNSC, and a Python in /."
   (:require [clojure.java.io :as io] [clojure.string :as str]
             [clojure.test :refer [deftest is testing use-fixtures]]
-            [machines.gvisor :as m])
+            [ableger.gvisor :as m])
   (:import [java.nio.file Files] [java.nio.file.attribute FileAttribute]))
 
 (def ^:dynamic *rt* nil)
 (def ^:dynamic *root* nil)
 (def ^:dynamic *store* nil)
-(def here (str (.getParentFile (io/file (io/resource "machines/guest.py")))))
+(def here (str (.getParentFile (io/file (io/resource "ableger/guest.py")))))
 (defn runtime [store] (m/open-runtime {:runsc (System/getenv "RUNSC") :store store :incremental? (some? (System/getenv "INCREMENTAL")) :cgroup (System/getenv "CGROUP") :flags ["--ignore-cgroups"]}))
 (defn say [& words] (into ["python3" "/t/say.py"] (map str words)))
 (use-fixtures :once
@@ -81,7 +81,7 @@
 (deftest after-a-crash
   (let [store (str *store* "-crash")
         cmd ["java" "-cp" (System/getProperty "java.class.path") "clojure.main" "-e"
-             (str "(require 'machines.gvisor-test) (in-ns 'machines.gvisor-test)"
+             (str "(require 'ableger.gvisor-test) (in-ns 'ableger.gvisor-test)"
                   "(let [rt (runtime " (pr-str store) ")]"
                   " (prn (m/boot! rt {:rootfs \"/\" :command [\"python3\" \"/t/guest.py\"] :mounts {here \"/t\"} :ready (say \"total\")}))"
                   " (flush) (m/step rt (first (m/machines rt)) {:seed :same :command [\"sleep\" \"600\"] :ms 600000}))")]
@@ -147,7 +147,7 @@
 (deftest a-running-machine-freezes-what-changed
   (let [rt *rt* size #(.length (io/file (:machines rt) (:id %) "image" "pages.img"))
         live (m/start-live! rt {:rootfs "/" :command ["python3" "/test/keeps.py"] :env {"MB" 64 "PYTHONDONTWRITEBYTECODE" 1} :reseed :same
-                                :mounts {(str (System/getProperty "user.dir") "/test/machines") "/test"}})
+                                :mounts {(str (System/getProperty "user.dir") "/test/ableger") "/test"}})
         check (fn [[machine said]]
                 (let [copy (m/continue-live! rt machine)]
                   (try (is (= said (ask copy "sum")))

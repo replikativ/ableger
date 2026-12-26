@@ -1,3 +1,3 @@
 ;; For an application that has Dvergr itself, with `capacity/provide!`.
 {:paths ["src"]
- :deps {org.replikativ/machines {:local/root ".."}}}
+ :deps {org.replikativ/ableger {:local/root ".."}}}

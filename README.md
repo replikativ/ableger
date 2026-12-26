@@ -1,20 +1,25 @@
-# machines
+# Ableger
 
-Linux machines as immutable values, on gVisor, and programs in them whose effects are
-answered outside.
+Linux machines as immutable values, on [gVisor](https://gvisor.dev), and programs in them whose
+effects are answered outside. A frozen machine has its files, its processes and their memory, and
+any number of copies can go on from it. (An Ableger is a cutting: a piece of a plant that grows on
+by itself.)
+
+**This is early.** Names and formats will change, nothing is released, and it has run on one kind of
+computer only: Linux on x86-64.
 
 | Layer | Namespace | What it gives |
 |---|---|---|
-| Machines | `machines.gvisor` | Boot, freeze, and run a command in a copy: `machine -> [result machine]` |
-| Effects | `machines.effects`, `resources/machines/guest/machine.py` | A program runs to its next question. What is left of it is a continuation that can be resumed many times |
-| Foerster | `machines.foerster` (in `foerster/`) | Such a program is a Foerster model |
+| Machines | `ableger.gvisor` | Boot, freeze, and run a command in a copy: `machine -> [result machine]` |
+| Effects | `ableger.effects`, `resources/ableger/guest/machine.py` | A program runs to its next question. What is left of it is a continuation that can be resumed many times |
+| Foerster | `ableger.foerster` (in `foerster/`) | Such a program is a Foerster model |
 
 Each layer needs only those above it in the table.
 
 ## Machines
 
 ```clojure
-(require '[machines.gvisor :as m])
+(require '[ableger.gvisor :as m])
 (def rt (m/open-runtime {:runsc "/opt/gvisor/runsc" :store "/var/lib/machines"}))
 (def root (m/boot! rt {:rootfs "/images/python" :command ["python3" "/srv/app.py"]
                        :ready ["test" "-S" "/tmp/s"] :reseed ["/srv/reseed"]}))
@@ -34,7 +39,7 @@ With `:cgroup`, a directory of control groups that belongs to the runtime, machi
 
 `:account-memory` and `:account-cpus` of the runtime are what an account gets by itself.
 The kernel holds the limit for all sandboxes of the account together. A sandbox that takes more is
-ended with `:machines.gvisor/memory`, and the machine it was copied from can go on. Programs see the
+ended with `:ableger.gvisor/memory`, and the machine it was copied from can go on. Programs see the
 limit as the memory of their computer.
 
 ## Effects
@@ -45,7 +50,7 @@ run(lambda: perform("price", "coffee") * 2)
 ```
 
 ```clojure
-(require '[machines.effects :as e])
+(require '[ableger.effects :as e])
 (def host (e/open-host rt))
 (def q (e/start host {:rootfs … :command ["python3" "/srv/order.py"]}))  ; {:op "price" :args ["coffee"] :k …}
 (e/resume (:k q) 3)   ; {:op "return" :args [6]}
@@ -59,7 +64,7 @@ message. What nobody can reach any more is given back.
 ## Foerster
 
 ```clojure
-(infer/smc-infer (machines.foerster/model q) 100)
+(infer/smc-infer (ableger.foerster/model q) 100)
 ```
 
 The inference decides what is copied. A particle that goes on in its own world, from a site
@@ -76,19 +81,23 @@ to powers: there a program must return the same score each time.
 
 ## Shell and Dvergr
 
-`machines.shell` runs commands of a directory in a machine that stays: what one command starts is
+`ableger.shell` runs commands of a directory in a machine that stays: what one command starts is
 there for the next. A session is a value, so going on from an older one is a fork.
 
-`machines.dvergr/runner` is the `:run` of Dvergr's jail settings (dvergr#523). Every world of a
+`ableger.dvergr/runner` is the `:run` of Dvergr's jail settings (dvergr#523). Every world of a
 room has its own session, a fork of the room goes on with a copy, and `session`/`continue!` carry
 programs over to a later Run, next to the checkpoint of its files. With accounts, `provide-capacity!` makes the memory of a room's machines a
 capacity of the room, `:programs`, with the warnings and limits that Dvergr has for its heap. Programs read the packages that
-Dvergr installed for their project, and cannot list those of others. `open!` is all of this for a server. `experiments/nested` uses this for an inference around agents.
+Dvergr installed for their project, and cannot list those of others. `open!` is all of this for a server.
 
 ## gVisor
 
-Released versions work. `:incremental? true` shares unchanged memory between machines and
-loads it when it is used; it needs the gVisor branch `layers/demand-restore`.
+Released versions work, and save and load all memory of a machine each time. `:incremental? true` saves
+only what changed, loads what is used, and lets running copies share what none of them changed. It
+needs changes to gVisor that are not published yet.
+
+gVisor needs to create user namespaces and, for accounts, a control group that is delegated to it.
+Some distributions allow the former only to programs with an AppArmor profile.
 
 ## Limits
 
@@ -101,6 +110,10 @@ loads it when it is used; it needs the gVisor branch `layers/demand-restore`.
   that nothing limits yet.
 - `m/step` results stay until they are discarded.
 
-Tests: `RUNSC_DIR=… JDK=… dev/test.sh`, and `ALIASES=:foerster dev/test.sh machines.foerster-test`
+Tests: `RUNSC_DIR=… JDK=… dev/test.sh`, and `ALIASES=:foerster dev/test.sh ableger.foerster-test`
 (needs Docker). `dev/run.sh` runs a script the same way, and `dev/repl.sh` opens an nREPL on
 port 47888 with a runtime and a host ready.
+
+## License
+
+Apache License 2.0, see `LICENSE`.

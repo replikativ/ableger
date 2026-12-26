@@ -1,4 +1,4 @@
-(ns machines.gvisor
+(ns ableger.gvisor
   "Frozen machines as values, on unmodified gVisor.
 
    A frozen machine is a directory with the memory, processes and files of a sandbox
@@ -342,7 +342,7 @@
     nil))
 
 
-;; Live sandboxes: what `machines.effects` keeps between the effects of a program.
+;; Live sandboxes: what `ableger.effects` keeps between the effects of a program.
 
 (defn- with-channel
   "Call `(f in out)` with two named pipes in `bundle` for the stdin and stdout of a sandbox.

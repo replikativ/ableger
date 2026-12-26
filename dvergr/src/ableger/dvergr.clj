@@ -1,4 +1,4 @@
-(ns machines.dvergr
+(ns ableger.dvergr
   "The programs of a Dvergr room's shell in a machine.
 
    The machine belongs to the world of the room, like its files: what a command starts is
@@ -16,13 +16,13 @@
             [dvergr.intake.jail :as jail]
             [dvergr.room.capacity :as capacity]
             [dvergr.substrate.paths :as paths]
-            [machines.effects :as effects]
-            [machines.gvisor :as gvisor]
-            [machines.shell :as shell]
+            [ableger.effects :as effects]
+            [ableger.gvisor :as gvisor]
+            [ableger.shell :as shell]
             [org.replikativ.spindel.core :as spindel])
   (:import [java.io ByteArrayOutputStream File InputStream OutputStream]))
 
-(def ^:private place [:machines/session])
+(def ^:private place [:ableger/session])
 
 (def ^:private packages-at "/installed")
 
@@ -109,8 +109,8 @@
         (finally (capacity/measured! :programs world))))))
 
 (defn runner
-  "The `:run` of jail settings for `world`. `host` is a `machines.effects` host, `base` the
-   answer of `machines.shell/base!`."
+  "The `:run` of jail settings for `world`. `host` is a `ableger.effects` host, `base` the
+   answer of `ableger.shell/base!`."
   [{:keys [rt] :as host} base world]
   (let [account (when (:cgroup rt) (capacity/account world))]
     (partial run!* world #(shell/open host (cond-> (with-packages base) account (assoc :account account))))))
@@ -129,7 +129,7 @@
 (defn register!
   "Let every room run `commands` in a machine of its own. `jail/unregister!` ends that."
   [host base commands]
-  (jail/register! ::machines (fn [{:keys [world]}] {:commands commands :run (runner host base world)})))
+  (jail/register! ::ableger (fn [{:keys [world]}] {:commands commands :run (runner host base world)})))
 
 (defn session
   "What the programs of `world` stand at now, a value, or nil when none ran. It outlives the
@@ -154,7 +154,7 @@
   "The programs of this library that run in machines, in a directory of this host."
   [directory]
   (doseq [name ["machine.py" "shell.py"]]
-    (spit (doto (io/file directory name) io/make-parents) (slurp (io/resource (str "machines/guest/" name)))))
+    (spit (doto (io/file directory name) io/make-parents) (slurp (io/resource (str "ableger/guest/" name)))))
   (str directory))
 
 (defn open!

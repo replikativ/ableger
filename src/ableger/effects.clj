@@ -1,4 +1,4 @@
-(ns machines.effects
+(ns ableger.effects
   "Programs in machines whose effects are answered outside.
 
    A program asks and waits. `start` and `resume` run it to its next question:
@@ -14,7 +14,7 @@
    `:max-live` sandboxes run; beyond that, waiting ones are frozen and ended, and continue
    from there."
   (:require [clojure.data.json :as json]
-            [machines.gvisor :as gvisor])
+            [ableger.gvisor :as gvisor])
   (:import [java.io ByteArrayOutputStream InputStream OutputStream]
            [java.lang.ref Cleaner Reference]
            [java.util LinkedHashMap]
@@ -151,7 +151,7 @@
        (catch Throwable e (.release slots) (throw e))))
 
 (defn start
-  "Start the program `:command`, see `machines.gvisor/boot!`: its first question."
+  "Start the program `:command`, see `ableger.gvisor/boot!`: its first question."
   [{:keys [rt] :as host} opts]
   (question! host (with-slot host #(gvisor/start-live! rt opts)) nil opts))
 

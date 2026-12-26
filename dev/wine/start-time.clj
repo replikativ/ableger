@@ -1,4 +1,4 @@
-(require '[machines.gvisor :as m] '[clojure.string :as str])
+(require '[ableger.gvisor :as m] '[clojure.string :as str])
 (def rt (m/open-runtime {:runsc "/gvisor/runsc" :store "/tmp/m" :flags ["--ignore-cgroups"]}))
 (def env {"PATH" "/opt/wine-stable/bin:/usr/bin:/bin" "WINEARCH" "wow64" "HOME" "/w" "WINEPREFIX" "/w/p" "WINEDEBUG" "-all"})
 (try (let [root (m/boot! rt {:rootfs "/root-wine" :uid 1000 :gid 1000 :env env :cwd "/w" :command ["bash" "-c" "sleep 1000"] :ready ["true"] :ms 60000})]

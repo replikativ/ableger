@@ -1,5 +1,5 @@
 (require 'clojure.java.shell)
-(require '[machines.gvisor :as m] '[clojure.string :as str] '[clojure.java.io :as io])
+(require '[ableger.gvisor :as m] '[clojure.string :as str] '[clojure.java.io :as io])
 (def rt (m/open-runtime {:runsc "/gvisor/runsc" :store "/tmp/m" :incremental? true :flags ["--ignore-cgroups"]}))
 (def page "<title>shop</title><body style='font:28px sans-serif;margin:40px'><h2>Order form</h2><input id=i autofocus style='font-size:28px'> <button id=b style='font-size:28px' onclick='items.push(i.value);i.value=\"\";i.focus();draw()'>Add</button><ul id=l></ul><p id=t></p><script>let items=[],n=0;function draw(){l.innerHTML=items.map(x=>`<li>${x}`).join(``)};setInterval(()=>{t.textContent=`page alive for `+(++n)+` ticks`;document.title=`n`+n+` items `+items.join(`,`)},200)</script>")
 (def start (str "cat > /w/p.html <<'X'\n" page "\nX\nXvfb :1 -screen 0 1000x700x24 >/dev/null 2>&1 & sleep 2; export DISPLAY=:1; openbox >/dev/null 2>&1 & sleep 1; chromium --no-sandbox --disable-gpu --disable-dev-shm-usage --no-first-run --user-data-dir=/w/prof --window-size=1000,700 --window-position=0,0 file:///w/p.html >/w/log 2>&1"))

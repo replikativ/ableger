@@ -1,11 +1,11 @@
-(ns machines.foerster
+(ns ableger.foerster
   "Programs in machines as Foerster models: their `sample` and `observe` are sites of the
    model, so every inference method that works on sites works on them.
 
    The inference decides what is copied. A particle that goes on in its own world, from a
    site the method did not keep for later forks, continues its running sandbox. Only a world
    that was forked, or a site that was kept, needs a frozen machine."
-  (:require [machines.effects :as effects]
+  (:require [ableger.effects :as effects]
             [org.replikativ.foerster.core :refer [sample observe]]
             [org.replikativ.foerster.dist :as dist]
             [org.replikativ.spindel.core :as sp :refer [task defeffect]])
@@ -38,8 +38,8 @@
                  nil)]))
 
 (defn model
-  "A Foerster model of the program that stands at `question`, from `machines.effects/start`.
-   Its value is what the program returns. `opts` go to `machines.effects/resume`."
+  "A Foerster model of the program that stands at `question`, from `ableger.effects/start`.
+   Its value is what the program returns. `opts` go to `ableger.effects/resume`."
   ([question] (model question nil))
   ([question opts]
    (fn []

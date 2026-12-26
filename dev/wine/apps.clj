@@ -1,5 +1,5 @@
 (require 'clojure.java.shell)
-(require '[machines.gvisor :as m] '[clojure.string :as str] '[clojure.java.io :as io])
+(require '[ableger.gvisor :as m] '[clojure.string :as str] '[clojure.java.io :as io])
 (def rt (m/open-runtime {:runsc "/gvisor/runsc" :store "/tmp/m" :incremental? (some? (System/getenv "INCREMENTAL")) :flags ["--ignore-cgroups"]}))
 (def env {"PATH" "/opt/wine-stable/bin:/usr/bin:/bin" "WINEARCH" "wow64" "HOME" "/w" "DISPLAY" ":1" "WINEPREFIX" "/w/p" "WINEDEBUG" "-all"})
 (defn sh [label x c] (let [t (System/nanoTime) r (m/step rt x {:seed :same :ms 60000 :limit 20000000 :env env :command ["bash" "-c" c]})]

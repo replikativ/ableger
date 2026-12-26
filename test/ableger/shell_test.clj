@@ -1,9 +1,9 @@
-(ns machines.shell-test
+(ns ableger.shell-test
   (:require [clojure.java.io :as io]
             [clojure.test :refer [deftest is testing use-fixtures]]
-            [machines.effects :as effects]
-            [machines.gvisor :as m]
-            [machines.shell :as shell])
+            [ableger.effects :as effects]
+            [ableger.gvisor :as m]
+            [ableger.shell :as shell])
   (:import [java.nio.file Files]
            [java.nio.file.attribute FileAttribute]))
 
@@ -16,7 +16,7 @@
           host (effects/open-host rt)]
       (try (binding [*host* host] (f)) (finally (effects/close-host! host) (m/close-runtime! rt))))))
 
-(defn- open [] (shell/open *host* (shell/base! (directory) (str (System/getProperty "user.dir") "/resources/machines/guest"))))
+(defn- open [] (shell/open *host* (shell/base! (directory) (str (System/getProperty "user.dir") "/resources/ableger/guest"))))
 (defn- sh [session root command & [opts]]
   (-> (shell/run session (merge {:root root :at "/home/agent" :dir "/home/agent" :env {"PATH" "/usr/local/bin:/usr/bin:/bin"}} opts)
                  ["sh" "-c" command])

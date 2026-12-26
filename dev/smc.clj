@@ -1,6 +1,6 @@
 ;; SMC over a program in machines: time, processor time and what was frozen and copied.
 ;; ALIASES=:foerster dev/run.sh $PWD/dev/smc.clj -e N=100
-(require '[machines.foerster-test :as t] '[machines.effects :as e] '[machines.foerster :as mf] '[machines.gvisor :as m]
+(require '[ableger.foerster-test :as t] '[ableger.effects :as e] '[ableger.foerster :as mf] '[ableger.gvisor :as m]
          '[org.replikativ.foerster.core :as infer])
 (defn setting [k default] (parse-long (or (System/getenv k) (str default))))
 (defn cpu [] (/ (parse-long (second (re-find #"usage_usec (\d+)" (slurp "/sys/fs/cgroup/cpu.stat")))) 1e6))

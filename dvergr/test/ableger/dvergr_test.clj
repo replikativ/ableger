@@ -1,4 +1,4 @@
-(ns machines.dvergr-test
+(ns ableger.dvergr-test
   "The programs of a room in machines, and what they hold. See dev/test.sh."
   (:require [clojure.java.io :as io]
             [clojure.string :as str]
@@ -10,7 +10,7 @@
             [dvergr.rooms.forks :as forks]
             [dvergr.runtime.ctx :as rctx]
             [dvergr.substrate.paths :as paths]
-            [machines.dvergr :as machines]
+            [ableger.dvergr :as ableger]
             [org.replikativ.spindel.core :as spindel])
   (:import [java.io ByteArrayOutputStream]
            [java.nio.file Files]
@@ -21,7 +21,7 @@
 
 (deftest the-programs-of-a-room-share-its-limit
   (let [{:keys [run close! end! session continue!]}
-        (machines/open! {:runsc (System/getenv "RUNSC") :store (str (directory)) :cgroup (System/getenv "CGROUP")
+        (ableger/open! {:runsc (System/getenv "RUNSC") :store (str (directory)) :cgroup (System/getenv "CGROUP")
                             :account-memory (* 300 mb) :account-cpus 2 :incremental? (some? (System/getenv "INCREMENTAL"))})
         room (d/make-room {:id :programs :ctx (rctx/world) :store (store/make)}) root (str (directory)) levels (atom [])
         sh (fn [world command & [installed]]

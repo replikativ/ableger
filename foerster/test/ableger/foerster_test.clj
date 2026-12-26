@@ -1,10 +1,10 @@
-(ns machines.foerster-test
+(ns ableger.foerster-test
   "Inference on programs in machines against exact answers. The numbers of particles are
    small, so the tolerances are wide; the seeds are fixed."
   (:require [clojure.test :refer [deftest is testing use-fixtures]]
-            [machines.effects :as e]
-            [machines.foerster :as mf]
-            [machines.gvisor :as m]
+            [ableger.effects :as e]
+            [ableger.foerster :as mf]
+            [ableger.gvisor :as m]
             [org.replikativ.foerster.core :as infer]
             [org.replikativ.foerster.dist :as dist]
             [org.replikativ.foerster.inference.scmc :as scmc]
@@ -25,7 +25,7 @@
 (def here (System/getProperty "user.dir"))
 (defn program [& arguments]
   (e/start *host* {:rootfs "/" :command (into ["python3" "/test/walk.py"] arguments) :env {"PYTHONDONTWRITEBYTECODE" 1}
-                   :mounts {(str here "/resources/machines/guest") "/guest" (str here "/foerster/test/machines") "/test"}}))
+                   :mounts {(str here "/resources/ableger/guest") "/guest" (str here "/foerster/test/ableger") "/test"}}))
 
 (defn infer! [method model & args]
   (let [w (sp/world)]

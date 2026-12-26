@@ -1,4 +1,4 @@
-(ns machines.shell
+(ns ableger.shell
   "A shell's programs in a machine that stays between commands.
 
    A session is a value: the machine as the last command left it, and what is known of the
@@ -7,7 +7,7 @@
    a workspace forks its running programs by keeping the session."
   (:require [clojure.java.io :as io]
             [clojure.string :as str]
-            [machines.effects :as effects])
+            [ableger.effects :as effects])
   (:import [java.io File]
            [java.nio.file Files LinkOption OpenOption Path StandardOpenOption]
            [java.nio.file.attribute PosixFilePermission]
@@ -33,8 +33,8 @@
     {:rootfs (str root) :mounts {"/usr" "/usr" "/etc" "/etc" (str guest) "/guest"}}))
 
 (defn open
-  "A session with nothing in it. `host` is a `machines.effects` host, `opts` go to
-   `machines.gvisor/boot!`: at least a `:rootfs` with Python and `:mounts` that have `resources/machines/guest`
+  "A session with nothing in it. `host` is a `ableger.effects` host, `opts` go to
+   `ableger.gvisor/boot!`: at least a `:rootfs` with Python and `:mounts` that have `resources/ableger/guest`
    of this library at /guest."
   [host opts]
   {:k (:k (effects/start host (merge {:command ["python3" "-S" "/guest/shell.py"]
