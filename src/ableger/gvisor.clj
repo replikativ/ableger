@@ -7,7 +7,8 @@
    sandbox runs between steps, a failed step leaves nothing behind, and a step can be
    repeated from the same machine.
 
-   Machines have no network. What a command sends to the outside is its output.
+   Machines have no network. What a command sends to the outside is its output, and what it says to
+   the Unix sockets of its account, where a runtime has `:sockets?`.
 
    With a `:cgroup`, sandboxes belong to accounts. The sandboxes of an account share its
    memory limit, which the kernel holds: one that takes more is killed as a whole, and what
@@ -20,7 +21,10 @@
             [clojure.string :as str])
   (:import [java.io File]
            [java.nio.channels FileChannel]
-           [java.nio.file CopyOption Files LinkOption OpenOption StandardCopyOption StandardOpenOption]
+           [java.nio.file CopyOption Files FileVisitResult LinkOption OpenOption SimpleFileVisitor StandardCopyOption StandardOpenOption]
+           [java.nio.file.attribute BasicFileAttributes PosixFilePermissions]
+           [java.security MessageDigest]
+           [java.util HexFormat]
            [java.util.concurrent TimeUnit]))
 
 (defn- delete-tree! [^File f]
@@ -43,22 +47,30 @@
 
 (defn- run-process
   "Run argv. {:exit :out :err :cut?}, or :timeout? true once `ms` have passed. Output goes
-   to files, because a sandbox may keep the pipes of the command that started it."
-  [argv {:keys [ms limit in] :or {ms 60000 limit 1000000}}]
+   to files, because a sandbox may keep the pipes of the command that started it. `:check` is called
+   every second with the bytes of output so far, and throws when there is enough."
+  [argv {:keys [ms limit in check] :or {ms 60000 limit 1000000}}]
   (let [out (File/createTempFile "machine" ".out") err (File/createTempFile "machine" ".err")]
     (try
       (let [p (-> (ProcessBuilder. ^java.util.List (mapv str argv)) (.redirectOutput out) (.redirectError err) .start)
             _ (try (with-open [o (.getOutputStream p)] (when in (io/copy in o))) (catch java.io.IOException _))
-            done? (.waitFor p ms TimeUnit/MILLISECONDS)]
+            done? (try
+                    (if-not check
+                      (.waitFor p ms TimeUnit/MILLISECONDS)
+                      (loop [left (long ms)]
+                        (or (.waitFor p (min left 1000) TimeUnit/MILLISECONDS)
+                            (do (check (+ (.length out) (.length err)))
+                                (if (< 1000 left) (recur (- left 1000)) false)))))
+                    (catch Throwable t (.destroyForcibly p) (throw t)))]
         (when-not done? (.destroyForcibly p) (.waitFor p))
         (let [read (fn [f] (with-open [s (io/input-stream f)] (read-limited s limit)))
               o (read out) e (read err)]
           {:exit (.exitValue p) :out (:text o) :err (:text e) :cut? (or (:cut? o) (:cut? e)) :timeout? (not done?)}))
       (finally (.delete out) (.delete err)))))
 
-(defn- runsc [{:keys [runsc state flags]} & args]
+(defn- runsc [{:keys [runsc state flags sockets]} & args]
   (into (into [runsc "--root" (str state) "--network=none" "--overlay2=root:memory" "--directfs=false"
-               "--host-uds=none"] flags) args))
+               (if sockets "--host-uds=open" "--host-uds=none")] flags) args))
 
 (defn- check-run [what r]
   (when (or (:timeout? r) (not (zero? (:exit r))))
@@ -173,18 +185,20 @@
    it allows accounts, see `limit!`. `:account-memory` is the limit of an account that got none,
    in bytes; without it there is none. `:account-cpus` is how many processors the sandboxes of an account
    may use together, which needs the cpu controller. `:account-disk` is what the machines of an account may take
-   on disk, see `disk`. What an earlier process left unfinished is removed.
+   on disk, see `disk`. With `:sockets?`, machines find the sockets of their account, see `socket-dir`. What an earlier process left unfinished is removed.
    One runtime per store at a time."
   [{:keys [store cgroup] :as opts}]
-  (let [store (io/file store) machines (io/file store "machines") saved (io/file store "saved") work (io/file store "work") state (io/file store "state")]
-    (run! #(.mkdirs ^File %) [machines saved work state])
+  (let [store (io/file store) machines (io/file store "machines") saved (io/file store "saved") work (io/file store "work") state (io/file store "state")
+        sockets (when (:sockets? opts) (io/file store "net"))]
+    (run! #(.mkdirs ^File %) (cond-> [machines saved work state] sockets (conj sockets)))
+    (when sockets (Files/setPosixFilePermissions (.toPath sockets) (PosixFilePermissions/fromString "rwx------")))
     (let [channel (.getChannel (java.io.RandomAccessFile. (io/file store "lock") "rw"))
           lock (try (.tryLock channel) (catch java.nio.channels.OverlappingFileLockException _ nil))]
       (when-not lock (.close channel) (throw (ex-info "Another runtime uses this store" {:type ::in-use :store (str store)})))
-      (let [rt (assoc opts :machines machines :saved saved :work work :state state :channel channel :groups (atom {}) :disk-limits (atom {}))
+      (let [rt (assoc opts :machines machines :saved saved :work work :state state :sockets sockets :channel channel :groups (atom {}) :disk-limits (atom {}))
             version (first (str/split-lines (:out (run-process [(:runsc opts) "--version"] {}))))]
         (run! #(remove-sandbox! rt %) (sandboxes rt))
-        (run! delete-tree! (.listFiles work))
+        (run! delete-tree! (concat (.listFiles work) (when sockets (.listFiles sockets))))
         (finish-saving! saved)
         (when cgroup
           (doseq [^File g (.listFiles (io/file cgroup)) :when (str/starts-with? (.getName g) "a-")]
@@ -196,7 +210,9 @@
   (run! #(remove-sandbox! rt %) (sandboxes rt))
   (.close ^java.nio.channels.FileChannel (:channel rt)))
 
-(defn- bundle-spec [{:keys [rootfs command env mounts cwd uid gid] :or {cwd "/" uid 65534 gid 65534}}]
+(defn- bind [options [host guest]] {:destination guest :type "bind" :source (str host) :options (into ["rbind"] options)})
+
+(defn- bundle-spec [{:keys [rootfs command env mounts writes cwd uid gid] :or {cwd "/" uid 65534 gid 65534}}]
   {:ociVersion "1.0.0"
    :process {:user {:uid uid :gid gid} :args command :cwd cwd :noNewPrivileges true
              :env (into ["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"] (map (fn [[k v]] (str k "=" v))) env)
@@ -206,14 +222,30 @@
    :mounts (into [{:destination "/proc" :type "proc" :source "proc"}
                   {:destination "/dev" :type "tmpfs" :source "tmpfs"}
                   {:destination "/tmp" :type "tmpfs" :source "tmpfs" :options ["mode=1777"]}]
-                 (map (fn [[host guest]] {:destination guest :type "bind" :source host :options ["rbind" "ro"]})) mounts)
+                 (concat (map #(bind ["ro"] %) mounts) (map #(bind ["rw"] %) writes)))
    :linux {:namespaces (mapv #(hash-map :type %) ["pid" "network" "ipc" "uts" "mount"])}})
 
-(defn- with-size
-  "`spec` for a sandbox of `account`: programs in it see the limit as the size of the machine."
-  [rt account spec]
+(def sockets-at "Where machines find the sockets of their account." "/network")
+
+(defn socket-dir
+  "The directory with the Unix sockets that machines of `account` see at `sockets-at` and can connect to. Whoever
+   listens there decides what they reach. It belongs to the account, not to the machine: a machine that
+   goes on for another account finds the sockets of that one. A connection ends in every copy
+   of a machine, and the sandbox that was frozen while it ran on keeps its own."
+  ^File [{:keys [sockets]} account]
+  (when-not sockets (throw (ex-info "This runtime has no :sockets?" {:type ::no-sockets})))
+  ;; the path of a socket has 107 bytes at most
+  (let [name (subs (.formatHex (HexFormat/of) (.digest (MessageDigest/getInstance "SHA-256") (.getBytes (str account) "UTF-8"))) 0 16)]
+    (doto (io/file sockets name) .mkdirs (.setReadable true false) (.setExecutable true false))))
+
+(defn- for-account
+  "`spec` for a sandbox of `account`: programs in it see the limit as the size of the machine, and its sockets."
+  [{:keys [sockets] :as rt} account spec]
   (let [limit (when account (value (open-group! rt account) "memory.max"))]
-    (if limit (assoc-in spec [:linux :resources :memory :limit] limit) spec)))
+    (cond-> spec
+      limit (assoc-in [:linux :resources :memory :limit] limit)
+      (and sockets account) (update :mounts #(conj (filterv (comp not #{sockets-at} :destination) %)
+                                                   (bind ["ro"] [(socket-dir rt account) sockets-at]))))))
 
 (defn- machine-dir ^File [rt {:keys [id]}] (io/file (:machines rt) id))
 
@@ -324,7 +356,7 @@
 (defn- config-of
   "The configuration of a copy of the machine in `dir`. The limit of its account may have changed."
   [rt dir account]
-  (json/write-str (with-size rt account (json/read-str (slurp (io/file dir "config.json")) :key-fn keyword))))
+  (json/write-str (for-account rt account (json/read-str (slurp (io/file dir "config.json")) :key-fn keyword))))
 
 (defn- with-sandbox [rt f]
   (let [id (str "s" (random-uuid)) bundle (io/file (:work rt) id)]
@@ -341,7 +373,7 @@
   [rt {:keys [ready reseed ms account] :or {ms 120000} :as opts}]
   (with-sandbox rt
     (fn [id bundle]
-      (spit (io/file bundle "config.json") (json/write-str (with-size rt account (bundle-spec opts))))
+      (spit (io/file bundle "config.json") (json/write-str (for-account rt account (bundle-spec opts))))
       (begin! rt "start the machine" id account ["run" "-detach" "-bundle" bundle id])
       (let [until (+ (System/currentTimeMillis) ms)]
         (while (and ready (not (zero? (:exit (exec rt id {:command ready :ms 10000})))))
@@ -350,6 +382,34 @@
             (throw (ex-info "The machine did not become ready" {:type ::not-ready})))
           (Thread/sleep 100)))
       (freeze! rt id bundle {:reseed reseed :account account} {}))))
+
+(defn- tree-size
+  "Bytes of the files below `directory`, without following links. What goes meanwhile does not count."
+  [directory]
+  (let [size (volatile! 0)]
+    (Files/walkFileTree (.toPath (io/file directory))
+                        (proxy [SimpleFileVisitor] []
+                          (visitFile [_ ^BasicFileAttributes a] (vswap! size + (.size a)) FileVisitResult/CONTINUE)
+                          (visitFileFailed [_ _] FileVisitResult/CONTINUE)
+                          (postVisitDirectory [_ _] FileVisitResult/CONTINUE)))
+    @size))
+
+(defn once!
+  "Run `:command` in a sandbox that nothing is kept of: {:exit :out :err :cut?}. The options are those of `boot!`
+   and `step`; besides, `:writes` are {host guest} that it can write, `:most` bytes at about the most, and
+   `:timeout?` says that it took longer than `:ms`. When this returns or throws, the sandbox is gone. It pays with the memory of `:account`, and finds none of its sockets: `:mounts` can have others."
+  [rt {:keys [account ms in limit most writes] :or {limit 1000000} :as opts}]
+  (with-sandbox rt
+    (fn [id bundle]
+      (spit (io/file bundle "config.json") (json/write-str (for-account (dissoc rt :sockets) account (bundle-spec opts))))
+      ;; nothing is frozen and nobody else writes there, so it can use the files of this host directly
+      (let [fast (update rt :flags #(into (vec %) ["--directfs=true" "--file-access-mounts=exclusive"]))
+            r (run-process (join-group rt id account (apply runsc fast ["run" "-bundle" bundle id])) {:ms (or ms 60000) :in in :limit limit
+                            :check (fn [output]
+                                     (when (or (< (* 100 limit) output) (and most (< most (reduce + (map tree-size (keys writes))))))
+                                       (throw (ex-info "The program wrote too much" {:type ::too-much}))))})]
+        (when (killed? rt id) (throw (full rt account false)))
+        r))))
 
 (defn about [rt machine]
   (let [f (io/file (machine-dir rt machine) "machine.edn")]
@@ -478,6 +538,17 @@
       (when (.exists dir)
         {:machine (read-string (slurp (io/file dir "machine.edn"))) :data (read-string (slurp (io/file dir "data.edn")))}))))
 
+(defn copy!
+  "A machine of its own like `machine`, which belongs to `account`."
+  [rt machine account]
+  (let [about (check! rt machine) id (str (random-uuid)) part (io/file (:work rt) (str id ".copy"))]
+    (try (link-machine! (machine-dir rt machine) part)
+         (Files/delete (.toPath (io/file part "machine.edn")))
+         (spit (io/file part "machine.edn") (pr-str (assoc about :id id :account account)))
+         (rename! part (io/file (:machines rt) id))
+         {:id id}
+         (finally (delete-tree! part)))))
+
 (defn load!
   "What is saved as `name`: {:machine :data}, or nil. The machine is one of its own each time,
    so whoever loads it can discard it, and belongs to `:account`, if given. It throws when the machine
@@ -548,7 +619,7 @@
 (defn start-live!
   "Start `:command`, see `boot!`, and keep the sandbox running. We hold its stdin and stdout."
   [rt {:keys [account] :as opts}]
-  (live! rt "start the machine" (json/write-str (with-size rt account (bundle-spec opts))) (select-keys opts [:reseed :account]) nil ["run"]))
+  (live! rt "start the machine" (json/write-str (for-account rt account (bundle-spec opts))) (select-keys opts [:reseed :account]) nil ["run"]))
 
 (defn continue-live!
   "A running copy of the frozen `machine`."

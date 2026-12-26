@@ -76,7 +76,22 @@ def in_background(c):
     return code, None
 
 
+gate = None                # the program that passes on what arrives at a port, see gate.py
+
+
+def open_gate(socket, port):
+    global gate
+    if gate and os.path.exists(f"/proc/{gate}"): return
+    given, ours = os.pipe()
+    p = subprocess.Popen([sys.executable, "-S", os.path.join(os.path.dirname(os.path.abspath(__file__)), "gate.py"), socket, str(port)],
+                         stdin=subprocess.DEVNULL, stdout=ours, start_new_session=True)
+    os.close(ours)
+    with os.fdopen(given) as ready: ready.read()      # until it listens, or cannot
+    gate, p.returncode = p.pid, 0
+
+
 def command(c):
+    if c["gate"]: open_gate(*c["gate"])
     root, skip = c["at"], set(c["skip"])
     for path, (content, executable) in c["put"].items(): put(root, path, content, executable)
     for path in c["gone"]:

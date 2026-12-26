@@ -11,6 +11,7 @@
             [dvergr.runtime.ctx :as rctx]
             [dvergr.substrate.paths :as paths]
             [ableger.dvergr :as ableger]
+            [dvergr.intake.network :as network]
             [org.replikativ.spindel.core :as spindel])
   (:import [java.io ByteArrayOutputStream]
            [java.nio.file Files]
@@ -20,13 +21,13 @@
 (defn- directory [] (.toFile (Files/createTempDirectory "room" (into-array FileAttribute []))))
 
 (deftest the-programs-of-a-room-share-its-limit
-  (let [{:keys [run close! end! session continue!]}
+  (let [{:keys [settings close! end! session continue!]}
         (ableger/open! {:runsc (System/getenv "RUNSC") :store (str (directory)) :cgroup (System/getenv "CGROUP")
                             :account-memory (* 300 mb) :account-cpus 2 :incremental? (some? (System/getenv "INCREMENTAL"))})
         room (d/make-room {:id :programs :ctx (rctx/world) :store (store/make)}) root (str (directory)) levels (atom [])
         sh (fn [world command & [installed]]
              (let [out (ByteArrayOutputStream.) err (ByteArrayOutputStream.)
-                   exit ((run world) {:binds [[root "/home/agent"]] :dir "/home/agent" :env {"PATH" "/usr/local/bin:/usr/bin:/bin"} :out out :err err :installed installed}
+                   exit ((:run (settings world)) {:binds [[root "/home/agent"]] :dir "/home/agent" :env {"PATH" "/usr/local/bin:/usr/bin:/bin"} :out out :err err :installed installed}
                                                            ["sh" "-c" command])]
                [exit (str/trim (str out)) (str/trim (str err))]))
         hold (fn [n] (str "nohup python3 -c \"x=bytearray(b'1')*(" n "<<20); open('/tmp/ready','w').close(); import time\nwhile 1: x[::4096]=x[::4096]; time.sleep(0.05)\" >/dev/null 2>&1 & while [ ! -e /tmp/ready ]; do sleep 0.1; done"))
@@ -74,6 +75,8 @@
         (let [later (rctx/world)]
           (continue! later (session (:ctx room)))
           (is (= [0 "kept" ""] (sh later "cat /tmp/state")))
+          (end! later)
+          (is (= [0 "kept" ""] (sh (:ctx room) "cat /tmp/state")) "each room has its own")
           (end! (:ctx room))
           (is (nil? (programs)))
           (is (= 0 (first (sh (:ctx room) "true"))))))
@@ -87,9 +90,9 @@
   (let [store (str (directory)) archive {:backend :file :path (str (directory) "/archive") :id #uuid "6b0c5a0e-3a52-4f54-9f0e-0f4a7a5f1c11"}
         open! #(ableger/open! {:runsc (System/getenv "RUNSC") :store % :cgroup (System/getenv "CGROUP") :archive archive
                                :account-memory (* 500 mb) :incremental? (some? (System/getenv "INCREMENTAL"))})
-        sh (fn [{:keys [run]} world root command]
+        sh (fn [{:keys [settings]} world root command]
              (let [out (ByteArrayOutputStream.) err (ByteArrayOutputStream.)
-                   exit ((run world) {:binds [[root "/home/agent"]] :dir "/home/agent" :env {"PATH" "/usr/local/bin:/usr/bin:/bin"} :out out :err err}
+                   exit ((:run (settings world)) {:binds [[root "/home/agent"]] :dir "/home/agent" :env {"PATH" "/usr/local/bin:/usr/bin:/bin"} :out out :err err}
                                      ["sh" "-c" command])]
                [exit (str/trim (str out)) (str/trim (str err))]))
         root #(let [d (str (directory))] (spit (io/file d "a.txt") "a") d)
@@ -131,10 +134,10 @@
     (serve store (fn [k world _] (is (not ((:load! k) world "room")))))))
 
 (deftest a-room-at-its-limit-on-disk
-  (let [{:keys [run close!] :as k} (ableger/open! {:runsc (System/getenv "RUNSC") :store (str (directory)) :cgroup (System/getenv "CGROUP") :incremental? (some? (System/getenv "INCREMENTAL"))})
+  (let [{:keys [settings close!]} (ableger/open! {:runsc (System/getenv "RUNSC") :store (str (directory)) :cgroup (System/getenv "CGROUP") :incremental? (some? (System/getenv "INCREMENTAL"))})
         room (d/make-room {:id :disk :ctx (rctx/world) :store (store/make)}) root (str (directory))
         sh (fn [& argv] (let [out (ByteArrayOutputStream.) err (ByteArrayOutputStream.)
-                              exit ((run (:ctx room)) {:binds [[root "/home/agent"]] :dir "/home/agent" :env {"PATH" "/usr/local/bin:/usr/bin:/bin"} :out out :err err} argv)]
+                              exit ((:run (settings (:ctx room))) {:binds [[root "/home/agent"]] :dir "/home/agent" :env {"PATH" "/usr/local/bin:/usr/bin:/bin"} :out out :err err} argv)]
                           [exit (str out) (str err)]))]
     (try
       (spindel/with-world (:ctx room) (registry/register! room))
@@ -147,3 +150,75 @@
       (Thread/sleep 1500)
       (is (= [0 "x\n" ""] (sh "sh" "-c" "echo x")) "room again")
       (finally (d/close-room! room) (close!)))))
+
+(deftest programs-of-a-room-reach-what-its-policy-allows
+  (let [{:keys [settings close! session continue! save! load!]}
+        (ableger/open! {:runsc (System/getenv "RUNSC") :store (str (directory)) :cgroup (System/getenv "CGROUP") :incremental? (some? (System/getenv "INCREMENTAL"))})
+        room (d/make-room {:id :net :ctx (rctx/world) :store (store/make)}) other (d/make-room {:id :other :ctx (rctx/world) :store (store/make)})
+        root (str (directory)) policies (atom {})
+        in (fn [room world] (settings world {:network #(get @policies (:id room))}))
+        env {"PATH" "/usr/local/bin:/usr/bin:/bin"}
+        sh (fn [room world command]
+             (let [out (ByteArrayOutputStream.) err (ByteArrayOutputStream.)
+                   exit ((:run (in room world)) {:binds [[root "/home/agent"]] :dir "/home/agent" :env env :out out :err err} ["sh" "-c" command])]
+               [exit (str/trim (str out)) (str/trim (str err))]))
+        ;; the reason that the gate gives, or what the registry has
+        ask "python3 -c \"import urllib.request as u,urllib.error as e
+try: print(u.urlopen('http://127.0.0.1:8899/ms',timeout=5).read().decode())
+except e.HTTPError as x: print(x.code, x.reason)
+except Exception as x: print('nothing')\""
+        connect "python3 -c \"import http.client as h
+c=h.HTTPSConnection('127.0.0.1',8899,timeout=5); c.set_tunnel('%s',443)
+try: c.connect()
+except Exception as x: print(x)\""]
+    (with-redefs [network/shared-cache (network/open-cache {:directory (directory) :registries []})]
+      (try
+        (doseq [r [room other]] (spindel/with-world (:ctx r) (registry/register! r)))
+        (is (= "nothing" (second (sh room (:ctx room) ask))) "no network by itself")
+        (swap! policies assoc :net {:packages? true})
+        (is (= "404 Not Found" (second (sh room (:ctx room) ask))))
+        (is (str/includes? (second (sh room (:ctx room) (format connect "example.com"))) "403 Programs here may not connect to example.com"))
+        (testing "nor to the server, whatever is allowed"
+          (swap! policies assoc :net {:hosts :any})
+          (is (str/includes? (second (sh room (:ctx room) (format connect "localhost"))) "not on the public internet"))
+          (is (str/includes? (second (sh room (:ctx room) ask)) "403 Programs here may not get packages")))
+        (testing "what still runs hears of a change without another command"
+          (swap! policies assoc :net {:packages? true})
+          (sh room (:ctx room) (str "nohup sh -c 'while :; do sleep 0.2; " (str/replace ask "'" "'\\''") " > /tmp/new; mv /tmp/new /tmp/said; done' >/dev/null 2>&1 & sleep 1.5"))
+          (is (= "404 Not Found" (second (sh room (:ctx room) "cat /tmp/said"))))
+          (swap! policies assoc :net {})
+          (Thread/sleep 1500)
+          (is (= "403 Programs here may not get packages" (second (sh room (:ctx room) "cat /tmp/said")))))
+        (testing "a fork has the network of its room, and programs that go on elsewhere that of the other room"
+          (swap! policies assoc :net {:packages? true})
+          (let [fork (spindel/with-world (:ctx room) (forks/fork! room))]
+            (is (= "404 Not Found" (second (sh room (:ctx fork) ask))))
+            (d/discard fork))
+          (save! (:ctx room) "moves")
+          (is (load! (:ctx other) "moves"))
+          (is (= "nothing" (second (sh other (:ctx other) ask))))
+          (continue! (:ctx other) (session (:ctx room)))
+          (is (= "nothing" (second (sh other (:ctx other) ask))) "without a file in between too")
+          (swap! policies assoc :other {:hosts #{"example.com"}})
+          (is (= "403 Programs here may not get packages" (second (sh other (:ctx other) ask)))))
+        (testing "a policy that allows less replaces one that allowed more"
+          (sh room (:ctx room) ask)
+          ((:run (settings (:ctx room))) {:binds [[root "/home/agent"]] :dir "/home/agent" :env env} ["true"])
+          ;; the socket is still there
+          (is (= "403 Programs here may not get packages"
+                 (second (let [out (ByteArrayOutputStream.)]
+                           [((:run (settings (:ctx room))) {:binds [[root "/home/agent"]] :dir "/home/agent" :env env :out out} ["sh" "-c" ask]) (str/trim (str out))])))))
+        (testing "a program that is alone, such as one that installs packages"
+          (let [work (directory) tools (directory) out (ByteArrayOutputStream.)
+                close-gate! (network/open! {:socket (io/file tools "proxy") :policy (constantly {:packages? true})})
+                once (:once (in room (:ctx room)))
+                run (fn [command & [more]] (once (merge {:binds [[(str work) "/install"]] :reads {(str tools) "/tools"} :dir "/install" :env env :out out :err out} more) ["sh" "-c" command]))]
+            (is (= 3 (run "echo made > here; mkdir d; echo x > /tools/x; ls /home/agent /network; exit 3")))
+            (is (= "made\n" (slurp (io/file work "here"))))
+            (is (= ["proxy"] (vec (.list tools))) "it reads its tools")
+            (is (= 0 (run "python3 -c \"import socket; s=socket.socket(socket.AF_UNIX); s.connect('/tools/proxy'); s.sendall(b'GET /ms HTTP/1.1'+bytes([13,10,13,10])); print(s.recv(99))\"")))
+            (is (str/includes? (str out) "404 Not Found"))
+            (is (= 124 (run "sleep 60" {:timeout-ms 500})))
+            (is (= 1 (run "yes | head -c 300000000; sleep 30")) "one that prints without end is ended")
+            (close-gate!)))
+        (finally (run! d/close-room! [room other]) (close!))))))

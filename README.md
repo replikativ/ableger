@@ -123,14 +123,26 @@ Whatever a program draws without `sample` belongs to its own law, as in any prop
 a density. That is right for `sample`/`observe` programs, but a core set raises likelihoods
 to powers: there a program must return the same score each time.
 
+## Sockets
+
+Machines have no network. With `:sockets? true`, those of an account see the Unix sockets in
+`(m/socket-dir rt account)` at `/network`, and a process of the host that listens there decides what
+they reach. The sockets belong to the account: a machine that is loaded for another one finds those of that
+one, or none. `:gate` of `ableger.shell/run` lets programs that know proxies by a port use one of them.
+
+`(m/once! rt {… :command ["pip" …] :writes {"/srv/out" "/out"}})` runs a command in a sandbox that nothing is kept
+of, but what it writes to a directory of the host.
+
 ## Shell and Dvergr
 
 `ableger.shell` runs commands of a directory in a machine that stays: what one command starts is
 there for the next. A session is a value, so going on from an older one is a fork.
 
-`ableger.dvergr/runner` is the `:run` of Dvergr's jail settings (dvergr#523). Every world of a
+`ableger.dvergr/open!` gives the `:run` and `:once` of Dvergr's jail settings: programs of a room run in its
+machine, and packages are installed in a sandbox of their own. With `:network`, a policy, programs reach what
+Dvergr's gate lets them (`dvergr.intake.network`). Every world of a
 room has its own session, a fork of the room goes on with a copy, and `session`/`continue!` carry
-programs over to a later Run, next to the checkpoint of its files. With accounts, `provide-capacity!` makes the memory of a room's machines a
+programs over to a later Run, next to the checkpoint of its files. With accounts it makes the memory of a room's machines a
 capacity of the room, `:programs`, with the warnings and limits that Dvergr has for its heap. Programs read the packages that
 Dvergr installed for their project, and cannot list those of others. What the frozen machines of a room
 take on disk is another capacity, `:program-files`: at its limit no new program starts. `open!` is all of
@@ -156,7 +168,8 @@ Some distributions allow the former only to programs with an AppArmor profile.
 - Random numbers a program draws by itself are not part of the inference. `:seed` gives a
   copy numbers of its own (Python's `random` only).
 - What a program prints is dropped.
-- No network. What programs write counts as their memory.
+- No network but the sockets of an account. Connections end in every copy of a machine, and what a
+  program did outside is not undone. What programs write counts as their memory.
 - One process writes to an archive at a time.
 - `m/step` results stay until they are discarded.
 

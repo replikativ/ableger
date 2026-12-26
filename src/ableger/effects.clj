@@ -132,17 +132,20 @@
   [{:keys [^ScheduledExecutorService clock rt] :as host} live answer {:keys [ms limit] :or {ms 60000 limit 1000000}}]
   (let [late? (atom false) given? (atom false)
         end-it! #(when (compare-and-set! given? false true) (end! host live))
+        full #(ex-info "The program was ended: its account may not hold more memory" {:type ::gvisor/memory})
         alarm (.schedule clock ^Runnable #(do (reset! late? true) (end-it!)) (long ms) TimeUnit/MILLISECONDS)]
     (try
       (when answer
-        (doto ^OutputStream (:in live) (.write (.getBytes (str (json/write-str answer) "\n") "UTF-8")) .flush))
+        (try (doto ^OutputStream (:in live) (.write (.getBytes (str (json/write-str answer) "\n") "UTF-8")) .flush)
+             ;; it may have ended while it waited
+             (catch java.io.IOException e (throw (if (gvisor/killed? rt (:id live)) (full) e)))))
       (count! host :messages)
       (let [line (read-line! (:out live) limit)
             [op & args] (when line (json/read-str line))]
         (.cancel alarm false)
         (cond
           (nil? op) (throw (if (gvisor/killed? rt (:id live))
-                             (ex-info "The program was ended: its account may not hold more memory" {:type ::gvisor/memory})
+                             (full)
                              (ex-info "The program ended without an answer" {:type ::ended})))
           (= "error" op) (throw (ex-info (str "The program failed: " (first args)) {:type ::program :trace (first args)}))
           (= "return" op) (do (end-it!) {:op op :args (vec args)})
