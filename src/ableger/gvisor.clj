@@ -11,19 +11,25 @@
 
    With a `:cgroup`, sandboxes belong to accounts. The sandboxes of an account share its
    memory limit, which the kernel holds: one that takes more is killed as a whole, and what
-   it was copied from stays."
+   it was copied from stays.
+
+   `save!` keeps a machine under a name for a later process; `load!` gives it back."
   (:refer-clojure :exclude [bases])
   (:require [clojure.data.json :as json]
             [clojure.java.io :as io]
             [clojure.string :as str])
   (:import [java.io File]
-           [java.nio.file CopyOption Files LinkOption StandardCopyOption]
+           [java.nio.channels FileChannel]
+           [java.nio.file CopyOption Files LinkOption OpenOption StandardCopyOption StandardOpenOption]
            [java.util.concurrent TimeUnit]))
 
 (defn- delete-tree! [^File f]
   (when (Files/isDirectory (.toPath f) (into-array LinkOption [LinkOption/NOFOLLOW_LINKS]))
     (run! delete-tree! (.listFiles f)))
   (Files/deleteIfExists (.toPath f)))
+
+(defn- rename! [^File from ^File to]
+  (Files/move (.toPath from) (.toPath to) (into-array CopyOption [StandardCopyOption/ATOMIC_MOVE])))
 
 (defn- read-limited [^java.io.InputStream in limit]
   (let [out (java.io.ByteArrayOutputStream.) buffer (byte-array 65536)]
@@ -152,6 +158,13 @@
 (defn- sandboxes [rt]
   (->> (:out (runsc! rt "list sandboxes" {} "list" "-quiet")) str/split-lines (remove str/blank?)))
 
+(defn- finish-saving!
+  "A crash between the two renames of `save!` leaves the new machine beside its place."
+  [^File saved]
+  (doseq [^File f (.listFiles saved) :when (str/ends-with? (.getName f) ".new")]
+    (let [place (io/file saved (str/replace (.getName f) #"\.new$" ""))]
+      (delete-tree! place) (rename! f place))))
+
 (defn open-runtime
   "A runtime that keeps its machines under `:store`. `:runsc` is the path of the program,
    `:flags` go to every call of it. `:incremental?` saves only memory that a step used; it
@@ -159,18 +172,20 @@
    the kernel's control groups (version 2) that belongs to this runtime alone and has the memory controller;
    it allows accounts, see `limit!`. `:account-memory` is the limit of an account that got none,
    in bytes; without it there is none. `:account-cpus` is how many processors the sandboxes of an account
-   may use together, which needs the cpu controller. What an earlier process left unfinished is removed.
+   may use together, which needs the cpu controller. `:account-disk` is what the machines of an account may take
+   on disk, see `disk`. What an earlier process left unfinished is removed.
    One runtime per store at a time."
   [{:keys [store cgroup] :as opts}]
-  (let [store (io/file store) machines (io/file store "machines") work (io/file store "work") state (io/file store "state")]
-    (run! #(.mkdirs ^File %) [machines work state])
+  (let [store (io/file store) machines (io/file store "machines") saved (io/file store "saved") work (io/file store "work") state (io/file store "state")]
+    (run! #(.mkdirs ^File %) [machines saved work state])
     (let [channel (.getChannel (java.io.RandomAccessFile. (io/file store "lock") "rw"))
           lock (try (.tryLock channel) (catch java.nio.channels.OverlappingFileLockException _ nil))]
       (when-not lock (.close channel) (throw (ex-info "Another runtime uses this store" {:type ::in-use :store (str store)})))
-      (let [rt (assoc opts :machines machines :work work :state state :channel channel :groups (atom {}))
+      (let [rt (assoc opts :machines machines :saved saved :work work :state state :channel channel :groups (atom {}) :disk-limits (atom {}))
             version (first (str/split-lines (:out (run-process [(:runsc opts) "--version"] {}))))]
         (run! #(remove-sandbox! rt %) (sandboxes rt))
         (run! delete-tree! (.listFiles work))
+        (finish-saving! saved)
         (when cgroup
           (doseq [^File g (.listFiles (io/file cgroup)) :when (str/starts-with? (.getName g) "a-")]
             (close-account! rt (subs (.getName g) 2)))
@@ -208,7 +223,9 @@
   "A machine that would need more files of earlier ones is saved in full."
   32)
 
-(defn- link! [^File from ^File to]
+(defn link!
+  "Let `to` be the file `from`, which never changes."
+  [^File from ^File to]
   (Files/createLink (.toPath to) (.toPath from)))
 
 (defn- bases [^File dir] (take-while #(.exists ^File %) (map #(io/file dir "image" (str "base_" % ".img")) (range))))
@@ -221,11 +238,57 @@
     (doseq [^File f files] (link! f (io/file part "image" (.getName f))))
     (link! (io/file parent "image" "pages.img") (io/file part "image" (str "base_" (count files) ".img")))))
 
+;; Disk: what the files of an account's machines take, each counted once however many machines share it.
+
+(defn- image-files [^File dir] (.listFiles (io/file dir "image")))
+
+(defn- files-of
+  "[account files] of every place that keeps files of a machine."
+  [{:keys [^File machines ^File saved ^File work groups]}]
+  (concat
+   (for [^File dir (concat (.listFiles machines) (.listFiles saved))
+         :let [a (try (read-string (slurp (io/file dir "machine.edn"))) (catch java.io.IOException _))] :when a]
+     [(:account a) (image-files dir)])
+   ;; the machine that a sandbox continues from may be discarded already
+   (for [[id ^File g] @groups]
+     [(subs (.getName (.getParentFile g)) 2) (image-files (io/file work id "parent"))])))
+
+(defn- file-size
+  "[identity bytes], nil when it is gone by now."
+  [^File f]
+  (try (let [{:strs [dev ino size]} (Files/readAttributes (.toPath f) "unix:dev,ino,size" ^"[Ljava.nio.file.LinkOption;" (make-array LinkOption 0))]
+         [[dev ino] size])
+       (catch java.io.IOException _)))
+
+(defn disk-by-account
+  "{account bytes} on disk now."
+  [rt]
+  (update-vals (reduce (fn [m [account files]] (update m account (fnil into {}) (keep file-size) files)) {} (files-of rt))
+               #(reduce + (vals %))))
+
+(defn limit-disk!
+  "Let the machines of `account` take at most `bytes` on disk, nil for the runtime's `:account-disk`."
+  [{:keys [disk-limits]} account bytes]
+  (swap! disk-limits #(if bytes (assoc % account bytes) (dissoc % account)))
+  nil)
+
+(defn disk
+  "What the machines of `account` take on disk now, in bytes: {:held :limit}. Nothing stops a
+   freeze at the limit: from there on machines are saved in full, so that they let go of
+   the memory of earlier ones, and whoever starts work should not start more."
+  [{:keys [disk-limits account-disk] :as rt} account]
+  (let [limit (get @disk-limits account account-disk)]
+    (cond-> {:held (get (disk-by-account rt) account 0)} limit (assoc :limit limit))))
+
+(defn disk-full? [{:keys [disk-limits account-disk] :as rt} account]
+  (boolean (when-let [limit (and account (get @disk-limits account account-disk))]
+             (<= limit (:held (disk rt account))))))
+
 (defn- freeze!
   "Freeze the sandbox `id` as a machine, which ends it unless `:running?`. The machine
    exists once its directory has its name, so an interrupted freeze leaves none."
   [rt id ^File bundle about {:keys [ms ^File parent running?] :or {ms 120000}}]
-  (let [incremental? (and (:incremental? rt) parent (< (count (bases parent)) max-bases))
+  (let [incremental? (and (:incremental? rt) parent (< (count (bases parent)) max-bases) (not (disk-full? rt (:account about))))
         part (io/file (:work rt) (str id ".part")) new (str (random-uuid))]
     (.mkdirs part)
     (try
@@ -237,7 +300,7 @@
       (io/copy (io/file bundle "config.json") (io/file part "config.json"))
       (spit (io/file part "machine.edn") (pr-str (assoc about :id new :version (:version rt) :files (sizes part))))
       (when-not running? (run-process ["sync" "-f" (str part)] {}))
-      (Files/move (.toPath part) (.toPath (io/file (:machines rt) new)) (into-array CopyOption [StandardCopyOption/ATOMIC_MOVE]))
+      (rename! part (io/file (:machines rt) new))
       {:id new}
       (finally (delete-tree! part)))))
 
@@ -337,10 +400,109 @@
   [rt machine]
   (let [dir (machine-dir rt machine) gone (io/file (:work rt) (str (:id machine) ".gone"))]
     (when (.exists dir)
-      (Files/move (.toPath dir) (.toPath gone) (into-array CopyOption [StandardCopyOption/ATOMIC_MOVE]))
+      (rename! dir gone)
       (delete-tree! gone))
     nil))
 
+;; Saved machines are directories of links to the same files, so saving copies nothing and the machine
+;; that was saved can be discarded.
+
+(defn- saved-dir ^File [rt name]
+  (when-not (re-matches #"[A-Za-z0-9_-]{1,200}" (str name))
+    (throw (ex-info "The name of a saved machine has letters, digits, _ and -" {:type ::name :name name})))
+  (io/file (:saved rt) (str name)))
+
+(defn files
+  "{path file} of `machine`, all that a copy elsewhere needs beside `about`."
+  [rt machine]
+  (let [dir (machine-dir rt machine)]
+    (into {"config.json" (io/file dir "config.json")} (map (fn [^File f] [(str "image/" (.getName f)) f])) (image-files dir))))
+
+(defn all-files
+  "The memory of all machines on this disk."
+  [rt]
+  (mapcat (comp seq second) (files-of rt)))
+
+(defn- link-machine! [^File from ^File to]
+  (.mkdirs (io/file to "image"))
+  (doseq [^File f (concat (filter #(.isFile ^File %) (.listFiles from)) (image-files from))]
+    (link! f (io/file to (str (.relativize (.toPath from) (.toPath f)))))))
+
+(defn- force! [^File f]
+  (with-open [c (FileChannel/open (.toPath f) (into-array OpenOption [StandardOpenOption/READ]))] (.force c true)))
+
+(defn- place!
+  "Let the directory `part` be what is saved as `name`, on the disk when this returns."
+  [{:keys [^File saved work] :as rt} name ^File part]
+  (let [place (saved-dir rt name) new (io/file saved (str name ".new")) gone (io/file work (str (random-uuid) ".gone"))]
+    (doseq [f (file-seq part)] (force! f))
+    (try
+      (locking saved
+        (delete-tree! new)
+        (rename! part new)
+        (when (.exists place) (rename! place gone))
+        (rename! new place)
+        (force! saved))
+      (finally (delete-tree! gone)))
+    nil))
+
+(defn save!
+  "Keep `machine` as `name`, in place of what had this name, with `data` that can be read as EDN.
+   When this returns it is on the disk, and a later runtime on this store can `load!` it."
+  [rt name machine data]
+  (check! rt machine)
+  (let [part (io/file (:work rt) (str (random-uuid) ".saving"))]
+    (try
+      (link-machine! (machine-dir rt machine) part)
+      (spit (io/file part "data.edn") (pr-str data))
+      (place! rt name part)
+      (finally (delete-tree! part)))))
+
+(defn import!
+  "Save as `name` a machine that comes from elsewhere, with what `about` said of it there. `write!` gets a
+   function from each path of `files` to the place for that file."
+  [rt name about data write!]
+  (let [part (io/file (:work rt) (str (random-uuid) ".saving"))]
+    (try
+      (write! #(doto (io/file part %) io/make-parents))
+      (spit (io/file part "machine.edn") (pr-str about))
+      (spit (io/file part "data.edn") (pr-str data))
+      (place! rt name part)
+      (finally (delete-tree! part)))))
+
+(defn saved
+  "What is saved as `name`: {:machine about, :data what came with it}, or nil."
+  [rt name]
+  (let [dir (saved-dir rt name)]
+    (locking (:saved rt)
+      (when (.exists dir)
+        {:machine (read-string (slurp (io/file dir "machine.edn"))) :data (read-string (slurp (io/file dir "data.edn")))}))))
+
+(defn load!
+  "What is saved as `name`: {:machine :data}, or nil. The machine is one of its own each time,
+   so whoever loads it can discard it, and belongs to `:account`, if given. It throws when the machine
+   does not fit this runtime."
+  [rt name & [{:keys [account]}]]
+  (locking (:saved rt)
+    (when-let [{:keys [machine data]} (saved rt name)]
+      (let [id (str (random-uuid)) part (io/file (:work rt) (str id ".loading"))]
+        (try (link-machine! (saved-dir rt name) part)
+             (run! #(Files/delete (.toPath (io/file part %))) ["data.edn" "machine.edn"])
+             (spit (io/file part "machine.edn") (pr-str (cond-> (assoc machine :id id) account (assoc :account account))))
+             (rename! part (io/file (:machines rt) id))
+             (finally (delete-tree! part)))
+        (try (check! rt {:id id}) (catch Throwable e (discard! rt {:id id}) (throw e)))
+        {:machine {:id id} :data data}))))
+
+(defn saved-names [rt] (into #{} (map #(.getName ^File %)) (.listFiles ^File (:saved rt))))
+
+(defn forget!
+  "Give up what is saved as `name`."
+  [rt name]
+  (let [dir (saved-dir rt name) gone (io/file (:work rt) (str (random-uuid) ".gone"))]
+    (locking (:saved rt) (when (.exists dir) (rename! dir gone)))
+    (delete-tree! gone)
+    nil))
 
 ;; Live sandboxes: what `ableger.effects` keeps between the effects of a program.
 

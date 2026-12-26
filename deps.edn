@@ -5,6 +5,10 @@
            ;; Programs of Dvergr rooms, with a Dvergr that has `capacity/provide!`
            :dvergr {:extra-paths ["dvergr/src" "dvergr/test"]
                     :extra-deps {org.replikativ/dvergr {:git/url "https://github.com/replikativ/dvergr.git" :git/sha "2882e00a668c6775436f352cb6fa98db13aba73f"}}}
+           ;; Saved machines in any konserve store, such as S3
+           :konserve {:extra-paths ["konserve/src" "konserve/test"]
+                      :extra-deps {org.replikativ/konserve {:mvn/version "0.9.427"}
+                                   org.replikativ/konserve-s3 {:mvn/version "0.1.50"}}}
            ;; Foerster models from programs in machines. A library of its own once this is published.
            :foerster {:extra-paths ["foerster/src" "foerster/test"]
                       :extra-deps {org.replikativ/foerster {:git/url "https://github.com/replikativ/foerster.git" :git/sha "b7f1968c30c1d6cc126090204d53c0ab28860262"}}}}}

@@ -168,3 +168,39 @@
           (run! #(m/discard! rt (first %)) (butlast frozen))
           (check (peek frozen))))
       (finally (m/end! rt live)))))
+
+(deftest saved-machines-outlive-their-runtime
+  (let [a (:machine (go *root* ["add" 1])) b (:machine (go a ["add" 10]))]
+    (m/save! *rt* "x" a {:n 1})
+    (m/save! *rt* "x" b {:n 2})
+    (run! #(m/discard! *rt* %) [a b])
+    (is (= #{"x"} (m/saved-names *rt*)))
+    (is (= {:n 2} (:data (m/saved *rt* "x"))))
+    (is (nil? (m/load! *rt* "y")))
+    (is (= ::m/name (failure #(m/saved *rt* "../x"))))
+    (let [one (m/load! *rt* "x") two (m/load! *rt* "x")]
+      (m/discard! *rt* (:machine one))
+      (is (= "11" (out (go (:machine two) ["total"])))) "each is a copy of its own")
+    (testing "a crash while saving leaves one of both"
+      (.renameTo (io/file *store* "saved" "x") (io/file *store* "saved" "x.new"))
+      (#'m/finish-saving! (io/file *store* "saved"))
+      (is (= {:n 2} (:data (m/saved *rt* "x")))))
+    (m/forget! *rt* "x")
+    (is (nil? (m/saved *rt* "x")))))
+
+(deftest what-machines-share-counts-once-on-disk
+  (when (:incremental? *rt*)
+    (let [size (fn [] (m/disk *rt* "disk")) boot #(m/boot! *rt* {:rootfs "/" :command ["python3" "/t/guest.py"] :mounts {here "/t"} :env {"MB" 32} :account "disk"
+                                                                 :ready (say "total") :reseed (say "seed" "$SEED")})
+          a (boot) one (:held (size)) bs (mapv #(:machine (go a ["add" %])) (range 4))]
+      (is (< (* 32 1048576) one))
+      (is (< (:held (size)) (* 1.7 one)))
+      (testing "over the limit machines are saved in full, and let go of earlier ones"
+        (m/limit-disk! *rt* "disk" 1000)
+        (is (m/disk-full? *rt* "disk"))
+        (let [c (:machine (go (first bs) ["add" 1]))]
+          (is (= 1 (count (filter #(re-find #"pages.img|base_" (.getName ^java.io.File %)) (.listFiles (io/file *store* "machines" (:id c) "image"))))))
+          (run! #(m/discard! *rt* %) (cons a bs))
+          (is (< (:held (size)) (* 1.2 one)))
+          (m/discard! *rt* c)))
+      (is (zero? (:held (size)))))))

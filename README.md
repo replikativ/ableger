@@ -12,9 +12,10 @@ computer only: Linux on x86-64.
 |---|---|---|
 | Machines | `ableger.gvisor` | Boot, freeze, and run a command in a copy: `machine -> [result machine]` |
 | Effects | `ableger.effects`, `resources/ableger/guest/machine.py` | A program runs to its next question. What is left of it is a continuation that can be resumed many times |
+| Archive | `ableger.archive` (in `konserve/`) | Saved machines in any [konserve](https://github.com/replikativ/konserve) store, such as S3 |
 | Foerster | `ableger.foerster` (in `foerster/`) | Such a program is a Foerster model |
 
-Each layer needs only those above it in the table.
+Foerster needs the effects, all others need only the machines.
 
 ## Machines
 
@@ -41,6 +42,33 @@ With `:cgroup`, a directory of control groups that belongs to the runtime, machi
 The kernel holds the limit for all sandboxes of the account together. A sandbox that takes more is
 ended with `:ableger.gvisor/memory`, and the machine it was copied from can go on. Programs see the
 limit as the memory of their computer.
+
+### Saving
+
+```clojure
+(m/save! rt "room-7" a {:any "data"})   ; on the disk, for a later process
+(m/load! rt "room-7")                   ; {:machine … :data …}, a machine of its own each time
+```
+
+Saving copies nothing: files of machines never change, so it links them. With `ableger.archive` a
+saved machine goes to a konserve store and from there to another server:
+
+```clojure
+(def ar (archive/open (k/connect-store {:backend :s3 …} {:sync? true})))
+(archive/put! ar rt "room-7")
+(archive/fetch! ar other-rt "room-7")   ; then m/load! there
+```
+
+Files are stored in compressed pieces under their digests. What machines share is stored, sent and
+fetched once, and `archive/collect!` removes what no saved machine needs. A machine holds what its
+programs hold in memory, also secrets: use a store that you trust, or konserve's encryption.
+
+A machine goes on only with the same gVisor, the same files in its `:rootfs` and `:mounts` at the
+same paths, and a processor with the features that it saw. After an update of the system its
+programs may have to start again.
+
+`m/disk` says what the machines of an account take on disk, each file once. At `:account-disk`, or what
+`m/limit-disk!` set, machines are saved in full, which lets go of files of earlier ones.
 
 ## Effects
 
@@ -88,7 +116,10 @@ there for the next. A session is a value, so going on from an older one is a for
 room has its own session, a fork of the room goes on with a copy, and `session`/`continue!` carry
 programs over to a later Run, next to the checkpoint of its files. With accounts, `provide-capacity!` makes the memory of a room's machines a
 capacity of the room, `:programs`, with the warnings and limits that Dvergr has for its heap. Programs read the packages that
-Dvergr installed for their project, and cannot list those of others. `open!` is all of this for a server.
+Dvergr installed for their project, and cannot list those of others. What the frozen machines of a room
+take on disk is another capacity, `:program-files`: at its limit no new program starts. `open!` is all of
+this for a server, and its `:save!` and `:load!` let the programs of a room outlive it, with
+`:archive` also its disk.
 
 ## gVisor
 
@@ -109,11 +140,12 @@ Some distributions allow the former only to programs with an AppArmor profile.
 - Random numbers a program draws by itself are not part of the inference. `:seed` gives a
   copy numbers of its own (Python's `random` only).
 - What a program prints is dropped.
-- No network. What programs write counts as their memory, but frozen machines take disk space
-  that nothing limits yet.
+- No network. What programs write counts as their memory.
+- One process writes to an archive at a time.
 - `m/step` results stay until they are discarded.
 
-Tests: `RUNSC_DIR=… JDK=… dev/test.sh`, and `ALIASES=:foerster dev/test.sh ableger.foerster-test`
+Tests: `RUNSC_DIR=… JDK=… dev/test.sh`, and `ALIASES=:foerster dev/test.sh ableger.foerster-test`,
+`ALIASES=:konserve dev/test.sh ableger.archive-test`
 (needs Docker). `dev/run.sh` runs a script the same way, and `dev/repl.sh` opens an nREPL on
 port 47888 with a runtime and a host ready.
 

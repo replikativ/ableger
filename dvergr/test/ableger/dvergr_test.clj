@@ -82,3 +82,68 @@
         (capacity/on-level! ::test nil)
         (is (empty? (filter #(str/starts-with? (.getName ^java.io.File %) "a-") (.listFiles (io/file (System/getenv "CGROUP"))))) "a closed room holds nothing")
         (close!)))))
+
+(deftest the-programs-of-a-room-outlive-the-server
+  (let [store (str (directory)) archive {:backend :file :path (str (directory) "/archive") :id #uuid "6b0c5a0e-3a52-4f54-9f0e-0f4a7a5f1c11"}
+        open! #(ableger/open! {:runsc (System/getenv "RUNSC") :store % :cgroup (System/getenv "CGROUP") :archive archive
+                               :account-memory (* 500 mb) :incremental? (some? (System/getenv "INCREMENTAL"))})
+        sh (fn [{:keys [run]} world root command]
+             (let [out (ByteArrayOutputStream.) err (ByteArrayOutputStream.)
+                   exit ((run world) {:binds [[root "/home/agent"]] :dir "/home/agent" :env {"PATH" "/usr/local/bin:/usr/bin:/bin"} :out out :err err}
+                                     ["sh" "-c" command])]
+               [exit (str/trim (str out)) (str/trim (str err))]))
+        root #(let [d (str (directory))] (spit (io/file d "a.txt") "a") d)
+        counter "nohup python3 -c \"import time\nn=0\nwhile 1:\n n+=1; open('/tmp/n','w').write(str(n)); time.sleep(0.05)\" >/dev/null 2>&1 & sleep 1"
+        serve (fn [store f]
+                (let [k (open! store) room (d/make-room {:id (keyword (str "r" (random-uuid))) :ctx (rctx/world) :store (store/make)})]
+                  (try (spindel/with-world (:ctx room) (registry/register! room))
+                       (f k (:ctx room) room)
+                       (finally ((:close! k)) (d/close-room! room)))))
+        n #(parse-long (second (sh %1 %2 %3 "sleep 0.3; cat /tmp/n")))
+        seen (atom 0)]
+    (serve store (fn [k world room]
+                   (is (not ((:load! k) world "room")))
+                   (sh k world (root) (str "echo b > b.txt; " counter))
+                   (reset! seen (n k world (root)))
+                   ((:save! k) world "room")))
+    (testing "it goes on after a restart, on the files that are there now"
+      (serve store (fn [k world room]
+                     (is ((:load! k) world "room"))
+                     (let [r (root) more (n k world r)]
+                       (is (< @seen more (+ 200 @seen)) (str @seen " " more))
+                       (is (= [0 "a.txt" ""] (sh k world r "ls")) "files of an earlier project do not come back")
+                       (is (pos? (:held (:program-files (capacity/status room))))))
+                     ((:save! k) world "room"))))
+    (testing "and on another server, from the archive"
+      (serve (str (directory)) (fn [k world _]
+                                 (is ((:load! k) world "room"))
+                                 ;; this one has another path for the root, but the machine brings its own
+                                 (println "elsewhere:" (sh k world (root) "cat /tmp/n")))))
+    (testing "what cannot go on is said once"
+      (let [f (first (filter #(= "machine.edn" (.getName ^java.io.File %)) (file-seq (io/file store "saved"))))]
+        (spit f (str/replace (slurp f) #":version \"" ":version \"other ")))
+      (serve store (fn [k world _]
+                     (is ((:load! k) world "room"))
+                     (let [[exit out err] (sh k world (root) "echo new; ls /tmp")]
+                       (is (= [0 "new"] [exit out])) (is (str/includes? err "no longer fit")))
+                     (is (= [0 "" ""] (sh k world (root) "true")))
+                     ((:forget! k) "room"))))
+    (serve store (fn [k world _] (is (not ((:load! k) world "room")))))))
+
+(deftest a-room-at-its-limit-on-disk
+  (let [{:keys [run close!] :as k} (ableger/open! {:runsc (System/getenv "RUNSC") :store (str (directory)) :cgroup (System/getenv "CGROUP") :incremental? (some? (System/getenv "INCREMENTAL"))})
+        room (d/make-room {:id :disk :ctx (rctx/world) :store (store/make)}) root (str (directory))
+        sh (fn [& argv] (let [out (ByteArrayOutputStream.) err (ByteArrayOutputStream.)
+                              exit ((run (:ctx room)) {:binds [[root "/home/agent"]] :dir "/home/agent" :env {"PATH" "/usr/local/bin:/usr/bin:/bin"} :out out :err err} argv)]
+                          [exit (str out) (str err)]))]
+    (try
+      (spindel/with-world (:ctx room) (registry/register! room))
+      (is (zero? (first (sh "sh" "-c" "head -c 100000000 /dev/urandom > /tmp/big"))))
+      (Thread/sleep 1500)
+      (capacity/set-limits! room {:program-files (* 90 mb)})
+      (is (= :full (get-in (capacity/status room) [:program-files :level])))
+      (is (= 122 (first (sh "sh" "-c" "echo x"))))
+      (is (zero? (first (sh "machine" "rm" "/tmp/big"))))
+      (Thread/sleep 1500)
+      (is (= [0 "x\n" ""] (sh "sh" "-c" "echo x")) "room again")
+      (finally (d/close-room! room) (close!)))))

@@ -41,6 +41,17 @@
                                       :env {"PYTHONDONTWRITEBYTECODE" 1 "HOME" "/tmp"} :ms 60000} opts)))
    :files {}})
 
+(defn frozen
+  "What to keep of `session` for a later process: {:machine :data}, see `ableger.gvisor/save!`."
+  [{:keys [k files]}]
+  {:machine (effects/machine k) :data {:files (update-vals files (comp vec keys))}})
+
+(defn thaw
+  "The session that `frozen` gave, on a machine that nothing else uses."
+  [host {:keys [machine data]}]
+  ;; the files have other times and places now, so they are compared by content
+  {:k (effects/from-machine host machine) :files (update-vals (:files data) #(zipmap % (repeat nil)))})
+
 (defn- signature [^Path path]
   (let [{:strs [size ctime ino isRegularFile]}
         (Files/readAttributes path "unix:size,ctime,ino,isRegularFile" ^"[Ljava.nio.file.LinkOption;" no-follow)]

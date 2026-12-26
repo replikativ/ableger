@@ -114,9 +114,21 @@
           :else (do (.write out buffer 0 n)
                     (if (= 10 (aget buffer (dec n))) (.toString out "UTF-8") (recur))))))))
 
+(defn- continuation [{:keys [^ExecutorService threads] :as host} state]
+  (let [k (Continuation. host state)]
+    (.register cleaner k (fn [] (try (.execute threads #(drop! host state))
+                                     (catch java.util.concurrent.RejectedExecutionException _))))
+    k))
+
+(defn from-machine
+  "The continuation that `machine` was frozen from, see `machine`, for example in an earlier process.
+   It owns the machine from now on."
+  [host machine]
+  (continuation host (atom {:machine machine})))
+
 (defn- question!
   "Send `answer`, unless the program was just started, and wait for its next question."
-  [{:keys [^ScheduledExecutorService clock ^ExecutorService threads rt] :as host} live answer {:keys [ms limit] :or {ms 60000 limit 1000000}}]
+  [{:keys [^ScheduledExecutorService clock rt] :as host} live answer {:keys [ms limit] :or {ms 60000 limit 1000000}}]
   (let [late? (atom false) given? (atom false)
         end-it! #(when (compare-and-set! given? false true) (end! host live))
         alarm (.schedule clock ^Runnable #(do (reset! late? true) (end-it!)) (long ms) TimeUnit/MILLISECONDS)]
@@ -135,11 +147,9 @@
           (= "return" op) (do (end-it!) {:op op :args (vec args)})
           (not (compare-and-set! given? false true)) (throw (ex-info "late" {}))
           :else
-          (let [state (atom {:live live}) k (Continuation. host state)]
+          (let [state (atom {:live live})]
             (waits! host state)
-            (.register cleaner k (fn [] (try (.execute ^ExecutorService threads #(drop! host state))
-                                             (catch java.util.concurrent.RejectedExecutionException _))))
-            {:op op :args (vec args) :k k})))
+            {:op op :args (vec args) :k (continuation host state)})))
       (catch Throwable e
         (.cancel alarm false)
         (end-it!)
