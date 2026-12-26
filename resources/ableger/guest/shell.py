@@ -53,10 +53,13 @@ def link(path, target):
 
 def unlink(given, directory):
     """Take back the packages that a program in `directory` would find before those `given`, or without
-    any: Node looks in every directory above. Those of other projects stay for what still runs there."""
+    any: Node looks in every directory above. Those of a project above that has its own stay, as they
+    would in any checkout, and those of other projects, for what still runs there."""
     nearest = max((len(p) for p in given if os.path.basename(p) == "node_modules"), default=0)
     for path, target in list(linked.items()):
-        if path in given or len(path) < nearest or not (directory + "/").startswith(os.path.dirname(path).rstrip("/") + "/"): continue
+        if path in given: continue
+        if os.path.basename(path) == "node_modules" and (
+                len(path) < nearest or not (directory + "/").startswith(os.path.dirname(path).rstrip("/") + "/")): continue
         del linked[path]
         if os.path.islink(path) or not os.path.isdir(path): continue
         for name in os.listdir(path):

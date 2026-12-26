@@ -51,7 +51,9 @@
               (.mkdirs (io/file node "left-pad"))
               (is (= [0 "left-pad" ""] (sh (:ctx room) "ls node_modules" at)))
               (is (= [0 "left-pad" ""] (sh (:ctx room) "mkdir -p /home/agent/b; ls node_modules" (assoc at "/home/agent/b/node_modules" (str node)))))
-              (is (= [0 "" ""] (sh (:ctx room) "test ! -e node_modules" nil)) "gone")))
+              (is (= [0 "" ""] (sh (:ctx room) "test ! -e node_modules" nil)) "gone")
+              (sh (:ctx room) "true" {"/packages/python" (str (io/file store "python-1"))})
+              (is (= [0 "" ""] (sh (:ctx room) "test ! -e /packages/python/greet" nil)) "also for Python")))
           (is (thrown? clojure.lang.ExceptionInfo (sh (:ctx room) "true" {"/packages/python" "/etc"})))))
       (testing "a command that takes more ends, and the agent can go on"
         (sh (:ctx room) "echo kept > /tmp/state")
