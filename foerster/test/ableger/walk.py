@@ -31,4 +31,13 @@ def likelihood():
         score = -0.5 * (y - theta) ** 2
 
 
-run({"walk": walk, "depth": depth, "likelihood": likelihood}[sys.argv[1]])
+def asked():
+    """Asks somebody for each step, who may take a while."""
+    x = 0.0
+    for i, y in enumerate(DATA):
+        x += perform("step", x)
+        observe(normal(x, 0.5), y, f"y{i}")
+    return x
+
+
+run({"asked": asked, "walk": walk, "depth": depth, "likelihood": likelihood}[sys.argv[1]])

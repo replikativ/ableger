@@ -98,10 +98,11 @@
       (when-not (.tryAcquire slots)
         ;; sandboxes are not memory the collector sees, so tell it that they are short
         (System/gc)
-        (loop []
-          (when-not (.tryAcquire slots 200 TimeUnit/MILLISECONDS)
-            (evict! host)
-            (recur)))))))
+        (when-not (.tryAcquire slots 50 TimeUnit/MILLISECONDS)
+          (loop []
+            (let [evicted? (evict! host)]
+              (when-not (.tryAcquire slots (if evicted? 0 100) TimeUnit/MILLISECONDS)
+                (recur)))))))))
 
 (defn- read-line! [^InputStream in limit]
   (let [out (ByteArrayOutputStream.) buffer (byte-array 8192)]
@@ -192,13 +193,18 @@
      (Reference/reachabilityFence k)
      (question! host live (cond-> {:value value} (and seed copy?) (assoc :seed seed)) opts))))
 
-(defn resume-async
-  "`resume` on a thread of the host. Calls `(complete! question)` or `(complete! error true)`."
-  [^Continuation k value opts complete!]
+(defn run-async
+  "`(f)` on a thread of the host of `k`. Calls `(complete! result)` or `(complete! error true)`."
+  [^Continuation k f complete!]
   (.execute ^ExecutorService (:threads (.-host k))
-            (fn [] (let [[r failed?] (try [(resume k value opts) false] (catch Throwable e [e true]))]
+            (fn [] (let [[r failed?] (try [(f) false] (catch Throwable e [e true]))]
                      (if failed? (complete! r true) (complete! r)))))
   nil)
+
+(defn resume-async
+  "`resume` on a thread of the host, see `run-async`."
+  [k value opts complete!]
+  (run-async k #(resume k value opts) complete!))
 
 (defn machine
   "The frozen machine of `k`, which lives as long as `k` can be reached."

@@ -132,3 +132,12 @@
       (is (<= (count (:coreset fit)) 6))
       (is (zero? (:freezes (e/counts *host*))))
       (is (< (abs (- m (/ (reduce + xs) (count xs)))) 0.15)))))
+
+(deftest others-answer-other-questions
+  (let [[m _ l] (exact-walk [0.8 1.9 2.7 4.1]) random (java.util.Random. 1) asked (atom 0)
+        step (fn [_] (swap! asked inc) (Thread/sleep 5) (locking random (.nextGaussian random)))
+        r (infer! infer/smc-infer (mf/model (program "asked") {:answers {"step" step}}) 60 {:seed 1 :resample-threshold ##Inf})]
+    (is (= 240 @asked))
+    (is (< (abs (- m (mean r))) 0.35))
+    (is (< (abs (- l (measure/log-marginal r))) 1.0))
+    (is (thrown? Exception (infer! infer/smc-infer (mf/model (program "asked")) 2 {:seed 1})))))

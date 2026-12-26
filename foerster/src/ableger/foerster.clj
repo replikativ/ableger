@@ -37,11 +37,18 @@
                                        (fn ([q] (complete! (assoc q :owner owner))) ([e _] (complete! e true))))
                  nil)]))
 
+(defeffect outside
+  [[{:keys [k]} f args] _ctx]
+  [:external (fn [complete!] (effects/run-async k #(apply f args) complete!) nil)])
+
 (defn model
   "A Foerster model of the program that stands at `question`, from `ableger.effects/start`.
-   Its value is what the program returns. `opts` go to `ableger.effects/resume`."
+   Its value is what the program returns. `:answers` are functions {op f} for other questions of the
+   program, such as a call of a language model: `(f & args)` runs on a thread of its own and may
+   block. Every particle gets an answer of its own, and a method that goes back to before a question
+   asks again: the answer is a draw from a law without a density. All other `opts` go to `ableger.effects/resume`."
   ([question] (model question nil))
-  ([question opts]
+  ([question {:keys [answers] :as opts}]
    (fn []
      (task
       (loop [{:keys [op args] :as q} question n 0]
@@ -53,4 +60,8 @@
                       (observe (law l) value :id (or id n))
                       (recur (answer q nil opts) (inc n)))
           "return" (first args)
-          (throw (ex-info (str "No model answers " op) {:type ::unknown-effect :op op}))))))))
+          (if-let [f (get answers op)]
+            ;; a site of its own: without one, particles that made no choice yet would share an answer
+            (let [_ (sample (dist/uniform 0.0 1.0) :id [:asked n]) v (outside q f args)]
+              (recur (answer q v opts) (inc n)))
+            (throw (ex-info (str "No model answers " op) {:type ::unknown-effect :op op})))))))))
