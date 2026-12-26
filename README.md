@@ -93,8 +93,11 @@ Dvergr installed for their project, and cannot list those of others. `open!` is 
 ## gVisor
 
 Released versions work, and save and load all memory of a machine each time. `:incremental? true` saves
-only what changed, loads what is used, and lets running copies share what none of them changed. It
-needs changes to gVisor that are not published yet.
+only what changed and lets copies share memory. It needs our [experimental fork of
+gVisor](https://github.com/replikativ/gvisor/blob/layers/LAYERS.md), at
+[release-20261224.0-layers.1](https://github.com/replikativ/gvisor/releases/tag/release-20261224.0-layers.1),
+which has a build for x86-64. Copies of one machine can then learn from access times which of its memory
+the others use, so don't share machines between users that must not learn anything about each other.
 
 gVisor needs to create user namespaces and, for accounts, a control group that is delegated to it.
 Some distributions allow the former only to programs with an AppArmor profile.
