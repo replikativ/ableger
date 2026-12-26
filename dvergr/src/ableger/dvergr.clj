@@ -194,18 +194,19 @@
    :thread (Executors/newSingleThreadExecutor (reify ThreadFactory (newThread [_ r] (doto (Thread. ^Runnable r "machine-saver") (.setDaemon true)))))})
 
 (defn- save-one! [{:keys [rt archive pending saved]} name]
-  (let [[{session name}] (swap-vals! pending dissoc name)]
-    (when session
-      (try
-        (if (= ::forget session)
-          (do (gvisor/forget! rt name) (when archive ((:forget! archive) name)))
-          (let [{:keys [machine data]} (shell/frozen session)]
-            (gvisor/save! rt name machine data)
-            (java.lang.ref.Reference/reachabilityFence (:k session))
-            (when archive ((:put! archive) name))))
-        (when (and archive (zero? (mod (swap! saved inc) 100))) ((:collect! archive)))
-        (catch Throwable t
-          (log/warn ::save "The programs of a room could not be saved" {:name name :error (ex-message t)}))))))
+  (when-let [session (get @pending name)]
+    (try
+      (if (= ::forget session)
+        (do (gvisor/forget! rt name) (when archive ((:forget! archive) name)))
+        (let [{:keys [machine data]} (shell/frozen session)]
+          (gvisor/save! rt name machine data)
+          (java.lang.ref.Reference/reachabilityFence (:k session))
+          (when archive ((:put! archive) name))))
+      (when (and archive (zero? (mod (swap! saved inc) 100))) ((:collect! archive)))
+      (catch Throwable t
+        (log/warn ::save "The programs of a room could not be saved" {:name name :error (ex-message t)})))
+    ;; what came meanwhile has a turn of its own
+    (swap! pending #(if (identical? session (get % name)) (dissoc % name) %))))
 
 (defn- soon! [{:keys [^ExecutorService thread pending] :as saver} name what]
   (swap! pending assoc name what)
@@ -221,11 +222,14 @@
 (defn- load!
   "Let the programs of `world` go on from what was saved as `name`. Whether there was anything. When it
    cannot go on here, the next command says so."
-  [{:keys [host]} {:keys [rt archive]} world name]
-  (let [thawed (try
-                 (when-let [s (let [here #(gvisor/load! rt name {:account (capacity/account world)})]
+  [{:keys [host]} {:keys [rt archive pending]} world name]
+  (let [waits (get @pending name)
+        thawed (try
+                 (if waits
+                   (when-not (= ::forget waits) waits)
+                   (when-let [s (let [here #(gvisor/load! rt name {:account (capacity/account world)})]
                                   (or (here) (when (and archive ((:fetch! archive) name)) (here))))]
-                   (assoc (shell/thaw host s) :thawed? true))
+                     (assoc (shell/thaw host s) :thawed? true)))
                  (catch Exception e
                    (log/warn ::load "Saved programs cannot go on" {:name name :error (ex-message e)})
                    {:thawed? true}))]
