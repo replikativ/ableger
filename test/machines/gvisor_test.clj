@@ -9,7 +9,7 @@
 (def ^:dynamic *root* nil)
 (def ^:dynamic *store* nil)
 (def here (str (.getParentFile (io/file (io/resource "machines/guest.py")))))
-(defn runtime [store] (m/open-runtime {:runsc (System/getenv "RUNSC") :store store :incremental? (some? (System/getenv "INCREMENTAL")) :flags ["--ignore-cgroups"]}))
+(defn runtime [store] (m/open-runtime {:runsc (System/getenv "RUNSC") :store store :incremental? (some? (System/getenv "INCREMENTAL")) :cgroup (System/getenv "CGROUP") :flags ["--ignore-cgroups"]}))
 (defn say [& words] (into ["python3" "/t/say.py"] (map str words)))
 (use-fixtures :once
   (fn [f]
@@ -99,6 +99,39 @@
         (is (= #{machine} (m/machines rt)))
         (is (= "3" (out (m/step rt machine {:seed :same :command (say "add" 3)}))))
         (finally (m/close-runtime! rt))))))
+
+(defn boot [account] (m/boot! *rt* {:rootfs "/" :command ["python3" "/t/guest.py"] :mounts {here "/t"} :env {"MB" 1} :ready (say "total") :account account}))
+(def mb 1048576)
+(defn python [machine code] (m/step *rt* machine {:seed :same :command ["python3" "-c" code]}))
+(defn take-mb [n] (str "x=bytearray(b'1')*(" n "<<20); print(len(x)>>20)"))
+
+(deftest an-account-has-a-limit
+  (m/limit! *rt* "small" (* 256 mb))
+  (let [small (boot "small") other (boot "other")]
+    (is (= "100" (out (python small (take-mb 100)))))
+    (testing "a machine that takes more is ended, and what it was copied from stays"
+      (is (= ::m/memory (failure #(python small (take-mb 400)))))
+      (is (= "0" (out (go small ["total"]))))
+      (is (= "400" (out (python other (take-mb 400)))) "others have their own"))
+    (testing "programs see it"
+      (is (= "256" (out (python small "print(int(open('/proc/meminfo').readline().split()[1])>>10)")))))
+    (testing "it can change, also for machines that exist"
+      (m/limit! *rt* "small" (* 600 mb))
+      (is (= "400" (out (python small (take-mb 400)))))
+      (is (= "600" (out (python small "print(int(open('/proc/meminfo').readline().split()[1])>>10)")))))
+    (testing "copies share it"
+      (m/limit! *rt* "small" (* 400 mb))
+      (let [lives (doall (repeatedly 3 #(m/continue-live! *rt* small)))
+            hold #(#'m/exec *rt* (:id %) {:command ["python3" "-c" (str (take-mb 200) "; import time; time.sleep(3)")]})]
+        (is (< 0 (:held (m/usage *rt* "small")) (* 400 mb)))
+        (doall (pmap hold lives))
+        (is (<= 1 (count (filter #(m/killed? *rt* (:id %)) lives)) 2) "somebody has to go, not everybody")
+        (is (<= (:held (m/usage *rt* "small")) (* 400 mb)))
+        (run! #(m/end! *rt* %) lives)))
+    (m/close-account! *rt* "small")
+    (is (= {:held 0} (m/usage *rt* "small")))
+    (is (= [] (filter #(re-find #"^s" (.getName ^java.io.File %)) (file-seq (io/file (System/getenv "CGROUP") "a-other")))) "ended sandboxes leave no group")
+    (is (= ::m/account (failure #(m/limit! *rt* "../x" 1))))))
 
 (deftest long-chains
   (let [end (reduce (fn [x _] (let [n (:machine (go x ["add" 1]))] (when (not= x *root*) (m/discard! *rt* x)) n)) *root* (range 40))]

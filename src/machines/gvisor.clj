@@ -7,7 +7,11 @@
    sandbox runs between steps, a failed step leaves nothing behind, and a step can be
    repeated from the same machine.
 
-   Machines have no network. What a command sends to the outside is its output."
+   Machines have no network. What a command sends to the outside is its output.
+
+   With a `:cgroup`, sandboxes belong to accounts. The sandboxes of an account share its
+   memory limit, which the kernel holds: one that takes more is killed as a whole, and what
+   it was copied from stays."
   (:refer-clojure :exclude [bases])
   (:require [clojure.data.json :as json]
             [clojure.java.io :as io]
@@ -50,15 +54,87 @@
   (into (into [runsc "--root" (str state) "--network=none" "--overlay2=root:memory" "--directfs=false"
                "--host-uds=none"] flags) args))
 
-(defn- runsc! [rt what opts & args]
-  (let [r (run-process (apply runsc rt args) opts)]
-    (when (or (:timeout? r) (not (zero? (:exit r))))
-      (throw (ex-info (str "gVisor could not " what ": " (str/trim (subs (:err r) (max 0 (- (count (:err r)) 600)))))
-                      {:type ::runtime :what what :timeout? (:timeout? r)})))
-    r))
+(defn- check-run [what r]
+  (when (or (:timeout? r) (not (zero? (:exit r))))
+    (throw (ex-info (str "gVisor could not " what ": " (str/trim (subs (:err r) (max 0 (- (count (:err r)) 600)))))
+                    {:type ::runtime :what what :timeout? (:timeout? r)})))
+  r)
 
-(defn- remove-sandbox! [rt id]
-  (run-process (runsc rt "delete" "-force" id) {:ms 30000}))
+(defn- runsc! [rt what opts & args]
+  (check-run what (run-process (apply runsc rt args) opts)))
+
+;; Accounts: a control group for each under the `:cgroup` of the runtime, and in it one for
+;; each sandbox. The limit is the outer one's, so it holds for all of them together.
+
+(defn- group ^File [{:keys [cgroup]} account]
+  (when-not cgroup (throw (ex-info "This runtime has no :cgroup, so it cannot limit an account" {:type ::no-accounts})))
+  (when-not (re-matches #"[A-Za-z0-9_-]{1,100}" (str account))
+    (throw (ex-info "The name of an account has letters, digits, _ and -" {:type ::account :account account})))
+  (io/file cgroup (str "a-" account)))
+
+(defn- value [^File group file]
+  (let [f (io/file group file)] (when (.exists f) (let [s (str/trim (slurp f))] (when-not (= "max" s) (parse-long s))))))
+
+(defn- open-group! ^File [rt account]
+  (let [g (group rt account)]
+    (.mkdirs g)
+    (spit (io/file g "cgroup.subtree_control") "+memory")
+    g))
+
+(defn limit!
+  "Let the sandboxes of `account` hold at most `memory` bytes together, nil for any amount. It
+   holds at once for those that run. When they already hold more, the kernel ends some."
+  [rt account memory]
+  (let [g (open-group! rt account)]
+    (spit (io/file g "memory.swap.max") (if memory "0" "max"))
+    (spit (io/file g "memory.max") (str (or memory "max")))
+    nil))
+
+(defn usage
+  "What the sandboxes of `account` hold now, in bytes: {:held :limit}, no `:limit` when there is none.
+   Files that a sandbox read or wrote count while the kernel keeps them, and make room when needed."
+  [rt account]
+  (let [g (group rt account) limit (value g "memory.max")]
+    (cond-> {:held (or (value g "memory.current") 0)} limit (assoc :limit limit))))
+
+(defn- remove-group! [^File g]
+  (when (.exists g)
+    (spit (io/file g "cgroup.kill") "1")
+    ;; the kernel refuses while a killed process is not gone
+    (loop [n 0] (when-not (or (.delete g) (not (.exists g)) (< 500 n)) (Thread/sleep 10) (recur (inc n))))))
+
+(defn close-account!
+  "End the sandboxes of `account` and forget its limit."
+  [rt account]
+  (let [g (group rt account)]
+    (run! remove-group! (filter #(.isDirectory ^File %) (.listFiles g)))
+    (remove-group! g)))
+
+(defn- join-group
+  "`argv`, to start in a control group of its own that belongs to `account`."
+  [{:keys [groups] :as rt} id account argv]
+  (if-not account
+    argv
+    (let [g (io/file (open-group! rt account) id)]
+      (.mkdirs g)
+      (swap! groups assoc id g)
+      (spit (io/file g "memory.oom.group") "1")
+      (into ["sh" "-c" "echo $$ > \"$0\" && exec \"$@\"" (str (io/file g "cgroup.procs"))] argv))))
+
+(defn killed?
+  "Whether the kernel ended the sandbox `id` because its account was full."
+  [{:keys [groups]} id]
+  (let [f (io/file (or (get @groups id) "/nowhere") "memory.events")]
+    (boolean (and (.exists f) (re-find #"(?m)^oom_kill [1-9]" (slurp f))))))
+
+(defn- full [rt account]
+  (ex-info "The machine was ended: its account may not hold more memory" (merge {:type ::memory :account account} (usage rt account))))
+
+(defn- remove-sandbox! [{:keys [groups] :as rt} id]
+  (run-process (runsc rt "delete" "-force" id) {:ms 30000})
+  (when-let [g (and groups (get @groups id))]
+    (remove-group! g)
+    (swap! groups dissoc id)))
 
 (defn- sandboxes [rt]
   (->> (:out (runsc! rt "list sandboxes" {} "list" "-quiet")) str/split-lines (remove str/blank?)))
@@ -66,18 +142,24 @@
 (defn open-runtime
   "A runtime that keeps its machines under `:store`. `:runsc` is the path of the program,
    `:flags` go to every call of it. `:incremental?` saves only memory that a step used; it
-   needs a gVisor with `restore -on-demand` and `checkpoint -incremental`. What an earlier process left unfinished is removed.
+   needs a gVisor with `restore -on-demand` and `checkpoint -incremental`. `:cgroup` is a directory of
+   the kernel's control groups (version 2) that belongs to this runtime alone and has the memory controller;
+   it allows accounts, see `limit!`. What an earlier process left unfinished is removed.
    One runtime per store at a time."
-  [{:keys [store] :as opts}]
+  [{:keys [store cgroup] :as opts}]
   (let [store (io/file store) machines (io/file store "machines") work (io/file store "work") state (io/file store "state")]
     (run! #(.mkdirs ^File %) [machines work state])
     (let [channel (.getChannel (java.io.RandomAccessFile. (io/file store "lock") "rw"))
           lock (try (.tryLock channel) (catch java.nio.channels.OverlappingFileLockException _ nil))]
       (when-not lock (.close channel) (throw (ex-info "Another runtime uses this store" {:type ::in-use :store (str store)})))
-      (let [rt (assoc opts :machines machines :work work :state state :channel channel)
+      (let [rt (assoc opts :machines machines :work work :state state :channel channel :groups (atom {}))
             version (first (str/split-lines (:out (run-process [(:runsc opts) "--version"] {}))))]
         (run! #(remove-sandbox! rt %) (sandboxes rt))
         (run! delete-tree! (.listFiles work))
+        (when cgroup
+          (doseq [^File g (.listFiles (io/file cgroup)) :when (str/starts-with? (.getName g) "a-")]
+            (close-account! rt (subs (.getName g) 2)))
+          (spit (io/file cgroup "cgroup.subtree_control") "+memory"))
         (assoc rt :version version)))))
 
 (defn close-runtime! [rt]
@@ -96,6 +178,12 @@
                   {:destination "/tmp" :type "tmpfs" :source "tmpfs" :options ["mode=1777"]}]
                  (map (fn [[host guest]] {:destination guest :type "bind" :source host :options ["rbind" "ro"]})) mounts)
    :linux {:namespaces (mapv #(hash-map :type %) ["pid" "network" "ipc" "uts" "mount"])}})
+
+(defn- with-size
+  "`spec` for a sandbox of `account`: programs in it see the limit as the size of the machine."
+  [rt account spec]
+  (let [limit (when account (:limit (usage rt account)))]
+    (if limit (assoc-in spec [:linux :resources :memory :limit] limit) spec)))
 
 (defn- machine-dir ^File [rt {:keys [id]}] (io/file (:machines rt) id))
 
@@ -141,6 +229,16 @@
   (run-process (apply runsc rt "exec" (concat (mapcat (fn [[k v]] ["-env" (str k "=" v)]) env) [id] command))
                {:ms (or ms 60000) :in in :limit (or limit 1000000)}))
 
+(defn- begin! [rt what id account args]
+  (let [r (run-process (join-group rt id account (apply runsc rt args)) {:ms 120000})]
+    (when (killed? rt id) (throw (full rt account)))
+    (check-run what r)))
+
+(defn- config-of
+  "The configuration of a copy of the machine in `dir`. The limit of its account may have changed."
+  [rt dir account]
+  (json/write-str (with-size rt account (json/read-str (slurp (io/file dir "config.json")) :key-fn keyword))))
+
 (defn- with-sandbox [rt f]
   (let [id (str "s" (random-uuid)) bundle (io/file (:work rt) id)]
     (.mkdirs bundle)
@@ -151,18 +249,20 @@
   "Start `:command` from the files of `:rootfs` and freeze it once `:ready`, a command,
    succeeds. `:mounts` are read-only {host guest}; they must stay as they are for as long as
    the machine or one made from it is used. `:reseed` is the command that gives the programs
-   in it a new seed; it gets SEED in its environment."
-  [rt {:keys [ready reseed ms] :or {ms 120000} :as opts}]
+   in it a new seed; it gets SEED in its environment. `:account` pays with memory for the
+   sandboxes of this machine and of all that are made from it."
+  [rt {:keys [ready reseed ms account] :or {ms 120000} :as opts}]
   (with-sandbox rt
     (fn [id bundle]
-      (spit (io/file bundle "config.json") (json/write-str (bundle-spec opts)))
-      (runsc! rt "start the machine" {:ms ms} "run" "-detach" "-bundle" bundle id)
+      (spit (io/file bundle "config.json") (json/write-str (with-size rt account (bundle-spec opts))))
+      (begin! rt "start the machine" id account ["run" "-detach" "-bundle" bundle id])
       (let [until (+ (System/currentTimeMillis) ms)]
         (while (and ready (not (zero? (:exit (exec rt id {:command ready :ms 10000})))))
+          (when (killed? rt id) (throw (full rt account)))
           (when (< until (System/currentTimeMillis))
             (throw (ex-info "The machine did not become ready" {:type ::not-ready})))
           (Thread/sleep 100)))
-      (freeze! rt id bundle {:reseed reseed} {}))))
+      (freeze! rt id bundle {:reseed reseed :account account} {}))))
 
 (defn about [rt machine]
   (let [f (io/file (machine-dir rt machine) "machine.edn")]
@@ -188,22 +288,23 @@
   [rt machine {:keys [seed keep?] :or {keep? true} :as opts}]
   (when-not (or (= :same seed) (integer? seed))
     (throw (ex-info "A step needs a :seed, an integer or :same" {:type ::seed})))
-  (let [{:keys [reseed]} (check! rt machine) dir (machine-dir rt machine)]
+  (let [{:keys [reseed account]} (check! rt machine) dir (machine-dir rt machine)]
     (when (and (integer? seed) (not reseed))
       (throw (ex-info "This machine has no way to take a new seed" {:type ::seed})))
     (with-sandbox rt
       (fn [id bundle]
-        (io/copy (io/file dir "config.json") (io/file bundle "config.json"))
-        (apply runsc! rt "continue the machine" {:ms 120000}
-               (concat ["restore" "-detach"] (when (:incremental? rt) ["-on-demand"])
-                       ["-bundle" bundle "-image-path" (io/file dir "image") id]))
+        (spit (io/file bundle "config.json") (config-of rt dir account))
+        (begin! rt "continue the machine" id account
+                (concat ["restore" "-detach"] (when (:incremental? rt) ["-on-demand"])
+                        ["-bundle" bundle "-image-path" (io/file dir "image") id]))
         (when (integer? seed)
           (let [r (exec rt id {:command reseed :env {"SEED" seed}})]
             (when-not (zero? (:exit r)) (throw (ex-info "The machine did not take its seed" {:type ::seed :err (:err r)})))))
         (let [r (exec rt id opts)]
+          (when (killed? rt id) (throw (full rt account)))
           (when (:timeout? r) (throw (ex-info "The command took too long" {:type ::timeout :out (:out r)})))
           (cond-> (dissoc r :timeout?)
-            keep? (assoc :machine (freeze! rt id bundle {:reseed reseed :parent (:id machine)} {:parent dir}))))))))
+            keep? (assoc :machine (freeze! rt id bundle {:reseed reseed :account account :parent (:id machine)} {:parent dir}))))))))
 
 (defn machines [rt] (into #{} (map (fn [^File f] {:id (.getName f)})) (.listFiles ^File (:machines rt))))
 
@@ -251,10 +352,12 @@
           (link! f (io/file bundle "parent" "image" (.getName f)))))
       (let [channel (with-channel bundle
                       (fn [in out]
-                        (let [argv (apply runsc (update rt :flags #(into ["--log" (str log)] %)) (concat args ["-detach" "-bundle" bundle id]))
+                        (let [argv (join-group rt id (:account about)
+                                               (apply runsc (update rt :flags #(into ["--log" (str log)] %)) (concat args ["-detach" "-bundle" bundle id])))
                               p (-> (ProcessBuilder. ^java.util.List (mapv str argv)) (.redirectInput ^File in) (.redirectOutput ^File out)
                                     (.redirectError java.lang.ProcessBuilder$Redirect/DISCARD) .start)]
                           (when-not (.waitFor p 120000 TimeUnit/MILLISECONDS) (.destroyForcibly p) (.waitFor p))
+                          (when (killed? rt id) (throw (full rt (:account about))))
                           (when-not (zero? (.exitValue p))
                             (throw (ex-info (str "gVisor could not " what ": " (when (.exists log) (str/trim (slurp log)))) {:type ::runtime :what what}))))))]
         (merge channel {:id id :bundle bundle :about about :parent (when parent (io/file bundle "parent"))}))
@@ -262,14 +365,14 @@
 
 (defn start-live!
   "Start `:command`, see `boot!`, and keep the sandbox running. We hold its stdin and stdout."
-  [rt opts]
-  (live! rt "start the machine" (json/write-str (bundle-spec opts)) {:reseed (:reseed opts)} nil ["run"]))
+  [rt {:keys [account] :as opts}]
+  (live! rt "start the machine" (json/write-str (with-size rt account (bundle-spec opts))) (select-keys opts [:reseed :account]) nil ["run"]))
 
 (defn continue-live!
   "A running copy of the frozen `machine`."
   [rt machine]
-  (let [{:keys [reseed]} (check! rt machine) dir (machine-dir rt machine)]
-    (live! rt "continue the machine" (slurp (io/file dir "config.json")) {:reseed reseed :parent (:id machine)}
+  (let [{:keys [reseed account]} (check! rt machine) dir (machine-dir rt machine)]
+    (live! rt "continue the machine" (config-of rt dir account) {:reseed reseed :account account :parent (:id machine)}
            (when (:incremental? rt) dir)
            (concat ["restore" "-image-path" (io/file dir "image")] (when (:incremental? rt) ["-on-demand"])))))
 

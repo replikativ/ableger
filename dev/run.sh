@@ -6,5 +6,5 @@ exec docker run --rm --memory "${MEM:-11g}" --cpus "${CPUS:-8}" --network "${NET
   --security-opt seccomp=unconfined --security-opt apparmor=unconfined --security-opt systempaths=unconfined \
   --cap-add SYS_ADMIN --cap-add SYS_PTRACE --cap-add NET_ADMIN "$@" \
   -v "$PWD:/w:ro" -v "$HOME/.m2:$HOME/.m2:ro" -v "$HOME/.gitlibs:$HOME/.gitlibs:ro" -v "$RUNSC_DIR:/gvisor:ro" -v "$JDK:/jdk:ro" \
-  -v "$F:/s.clj:ro" -v "${TMP_DIR:-/tmp}" -w /w ${INCREMENTAL:+-e INCREMENTAL=1} python:3.11-slim \
+  -v "$F:/s.clj:ro" -v "${TMP_DIR:-/tmp}" -w /w ${INCREMENTAL:+-e INCREMENTAL=1} python:3.11-slim sh /w/dev/cgroup.sh \
   timeout "${SECS:-280}" /jdk/bin/java -Xmx1g -cp "$(clojure -A:test$ALIASES -Spath)" clojure.main /s.clj

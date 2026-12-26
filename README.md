@@ -24,6 +24,18 @@ Each layer needs only those above it in the table.
 
 Processes, memory and files continue in every copy.
 
+With `:cgroup`, a directory of control groups that belongs to the runtime, machines have accounts:
+
+```clojure
+(m/limit! rt "room-7" (* 512 1024 1024))
+(m/boot! rt {… :account "room-7"})   ; and everything made from this machine
+(m/usage rt "room-7")                ; {:held … :limit …}
+```
+
+The kernel holds the limit for all sandboxes of the account together. A sandbox that takes more is
+ended with `:machines.gvisor/memory`, and the machine it was copied from can go on. Programs see the
+limit as the memory of their computer.
+
 ## Effects
 
 ```python
@@ -83,7 +95,7 @@ loads it when it is used; it needs the gVisor branch `layers/demand-restore`.
 - Random numbers a program draws by itself are not part of the inference. `:seed` gives a
   copy numbers of its own (Python's `random` only).
 - What a program prints is dropped.
-- No limits on memory, processors and disk yet, and no network.
+- No limits on processors and disk yet, and no network.
 - `m/step` results stay until they are discarded.
 
 Tests: `RUNSC_DIR=… JDK=… dev/test.sh`, and `ALIASES=:foerster dev/test.sh machines.foerster-test`

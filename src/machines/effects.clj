@@ -126,7 +126,9 @@
             [op & args] (when line (json/read-str line))]
         (.cancel alarm false)
         (cond
-          (nil? op) (throw (ex-info "The program ended without an answer" {:type ::ended}))
+          (nil? op) (throw (if (gvisor/killed? rt (:id live))
+                             (ex-info "The program was ended: its account may not hold more memory" {:type ::gvisor/memory})
+                             (ex-info "The program ended without an answer" {:type ::ended})))
           (= "error" op) (throw (ex-info (str "The program failed: " (first args)) {:type ::program :trace (first args)}))
           (= "return" op) (do (end-it!) {:op op :args (vec args)})
           (not (compare-and-set! given? false true)) (throw (ex-info "late" {}))
