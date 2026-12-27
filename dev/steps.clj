@@ -16,5 +16,5 @@
     (println "  all" (count (m/machines rt)) "machines on disk:" (first (clojure.string/split (:out (clojure.java.shell/sh "du" "-sm" "/tmp/m/machines")) #"\t")) "MB") (run! #(m/discard! rt %) (m/machines rt))))
 (doseq [mb [1 64 1024]] (trial (str "python " mb) {:rootfs "/" :command ["python3" "/t/guest.py"] :mounts {"/w/test/ableger" "/t"} :env {"MB" mb} :ready ["python3" "/t/say.py" "total"]} (fn [i] ["python3" "/t/say.py" "add" "1"])))
 (trial "jvm datahike" {:rootfs "/" :mounts {"/jdk" "/jdk" "/h" "/h"} :command ["/jdk/bin/java" "-Xmx700m" "--add-modules=jdk.incubator.vector" "--enable-native-access=ALL-UNNAMED" "-cp" "/h/dh/src:/h/dh/classes:/h/dh/resources:/h/jars/*" "clojure.main" "/h/Srv.clj"]
-  :ready ["python3" "/h/ev.py" "1"]} (fn [i] ["python3" "/h/ev.py" (str "(do (d/transact conn [{:n " (- -1 i) " :s \"x\"}]) (d/q (quote [:find (count ?e) . :where [?e :n]]) @conn))")]))
+                       :ready ["python3" "/h/ev.py" "1"]} (fn [i] ["python3" "/h/ev.py" (str "(do (d/transact conn [{:n " (- -1 i) " :s \"x\"}]) (d/q (quote [:find (count ?e) . :where [?e :n]]) @conn))")]))
 (m/close-runtime! rt) (shutdown-agents)

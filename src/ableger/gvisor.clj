@@ -489,11 +489,11 @@
       ;; nothing is frozen and nobody else writes there, so it can use the files of this host directly
       (let [fast (update rt :flags #(into (vec %) ["--directfs=true" "--file-access-mounts=exclusive"]))
             r (run-process (join-group rt id account (apply runsc fast ["run" "-bundle" bundle id])) {:ms (or ms 60000) :in in :limit limit
-                            :check (fn [output]
-                                     (when (or (< (* 100 limit) output) (and most (< most (reduce + (map tree-size (keys writes))))))
-                                       (throw (ex-info "The program wrote too much" {:type ::too-much})))
-                                     (when-let [reserve (:disk-reserve rt)]
-                                       (when (some #(< (free %) reserve) (cons bundle (keys writes))) (throw (no-disk account)))))})]
+                                                                                                      :check (fn [output]
+                                                                                                               (when (or (< (* 100 limit) output) (and most (< most (reduce + (map tree-size (keys writes))))))
+                                                                                                                 (throw (ex-info "The program wrote too much" {:type ::too-much})))
+                                                                                                               (when-let [reserve (:disk-reserve rt)]
+                                                                                                                 (when (some #(< (free %) reserve) (cons bundle (keys writes))) (throw (no-disk account)))))})]
         (when (killed? rt id) (throw (full rt account false)))
         r))))
 

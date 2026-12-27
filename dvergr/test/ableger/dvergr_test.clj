@@ -23,12 +23,12 @@
 (deftest the-programs-of-a-room-share-its-limit
   (let [{:keys [settings close! end! session continue!]}
         (ableger/open! {:runsc (System/getenv "RUNSC") :store (str (directory)) :cgroup (System/getenv "CGROUP")
-                            :account-memory (* 300 mb) :account-cpus 2 :incremental? (some? (System/getenv "INCREMENTAL"))})
+                        :account-memory (* 300 mb) :account-cpus 2 :incremental? (some? (System/getenv "INCREMENTAL"))})
         room (d/make-room {:id :programs :ctx (rctx/world) :store (store/make)}) root (str (directory)) levels (atom [])
         sh (fn [world command & [installed]]
              (let [out (ByteArrayOutputStream.) err (ByteArrayOutputStream.)
                    exit ((:run (settings world)) {:binds [[root "/home/agent"]] :dir "/home/agent" :env {"PATH" "/usr/local/bin:/usr/bin:/bin"} :out out :err err :installed installed}
-                                                           ["sh" "-c" command])]
+                                                 ["sh" "-c" command])]
                [exit (str/trim (str out)) (str/trim (str err))]))
         hold (fn [n] (str "nohup python3 -c \"x=bytearray(b'1')*(" n "<<20); open('/tmp/ready','w').close(); import time\nwhile 1: x[::4096]=x[::4096]; time.sleep(0.05)\" >/dev/null 2>&1 & while [ ! -e /tmp/ready ]; do sleep 0.1; done"))
         programs #(:programs (capacity/status room))]
@@ -74,8 +74,8 @@
       (testing "programs that were ended while they waited do not block the room"
         (capacity/set-limits! room {:programs (* 120 mb)})
         (let [[exit out err] (loop [n 0 said ""]
-                              (let [[exit out err] (sh (:ctx room) "echo again; ls /tmp/state") said (str said err)]
-                                (if (and (= 137 exit) (< n 3)) (recur (inc n) said) [exit out said])))]
+                               (let [[exit out err] (sh (:ctx room) "echo again; ls /tmp/state") said (str said err)]
+                                 (if (and (= 137 exit) (< n 3)) (recur (inc n) said) [exit out said])))]
           (is (str/starts-with? out "again"))
           ;; with machines that load their memory as they use it, a short command may be over before that is too much
           (is (or (and (= "again" out) (not= 0 exit) (str/includes? err "were ended"))
@@ -104,7 +104,7 @@
         sh (fn [{:keys [settings]} world root command]
              (let [out (ByteArrayOutputStream.) err (ByteArrayOutputStream.)
                    exit ((:run (settings world)) {:binds [[root "/home/agent"]] :dir "/home/agent" :env {"PATH" "/usr/local/bin:/usr/bin:/bin"} :out out :err err}
-                                     ["sh" "-c" command])]
+                                                 ["sh" "-c" command])]
                [exit (str/trim (str out)) (str/trim (str err))]))
         root #(let [d (str (directory))] (spit (io/file d "a.txt") "a") d)
         counter "nohup python3 -c \"import time\nn=0\nwhile 1:\n n+=1; open('/tmp/n','w').write(str(n)); time.sleep(0.05)\" >/dev/null 2>&1 & sleep 1"

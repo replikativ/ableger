@@ -1,0 +1,88 @@
+version: 2.1
+
+orbs:
+  tools: replikativ/clj-tools@0
+
+commands:
+  prepare:
+    steps:
+      - checkout
+      - restore_cache:
+          keys:
+            - v1-deps-{{ checksum "deps.edn" }}
+            - v1-deps-
+
+jobs:
+  jars:
+    executor: tools/clojurecli
+    steps:
+      - prepare
+      - run: clojure -M:format
+      - run: clojure -T:build jar
+
+  # Sandboxes need rights that a container of CircleCI does not have, so these run on a machine.
+  test:
+    parameters:
+      gvisor: {type: enum, enum: [simvisor, official]}
+      aliases: {type: string}
+      namespaces: {type: string}
+    machine:
+      image: ubuntu-2204:current
+    resource_class: large
+    steps:
+      - prepare
+      - run:
+          name: Install Java and Clojure
+          command: |
+            curl -fsSL -o /tmp/jdk.tar.gz "https://api.adoptium.net/v3/binary/latest/25/ga/linux/x64/jdk/hotspot/normal/eclipse"
+            mkdir -p ~/jdk && tar -xzf /tmp/jdk.tar.gz -C ~/jdk --strip-components 1
+            echo 'export JDK=$HOME/jdk JAVA_HOME=$HOME/jdk PATH=$HOME/jdk/bin:$PATH' >> "$BASH_ENV"
+            curl -fsSL -o /tmp/clojure.sh https://download.clojure.org/install/linux-install-1.12.0.1488.sh
+            sudo bash /tmp/clojure.sh
+      - run: dev/fetch-gvisor.sh << parameters.gvisor >> ~/gvisor
+      - run:
+          name: Download dependencies
+          command: |
+            mkdir -p ~/.m2 ~/.gitlibs
+            clojure -P -A:test<< parameters.aliases >>
+      - save_cache:
+          key: v1-deps-{{ checksum "deps.edn" }}
+          paths:
+            - ~/.m2
+            - ~/.gitlibs
+      - run:
+          name: Test
+          command: |
+            [ << parameters.gvisor >> = official ] || export INCREMENTAL=1
+            RUNSC_DIR=$HOME/gvisor ALIASES=<< parameters.aliases >> dev/test.sh << parameters.namespaces >>
+          no_output_timeout: 20m
+
+  # Every commit on main is a version.
+  publish:
+    executor: tools/clojurecli
+    steps:
+      - prepare
+      - run: clojure -T:build deploy
+      - run: clojure -T:build release
+
+workflows:
+  test-and-publish:
+    jobs:
+      - jars:
+          context: docker-deploy
+      - test:
+          name: machines-<< matrix.gvisor >>
+          matrix:
+            parameters:
+              gvisor: [simvisor, official]
+          aliases: ":dvergr:konserve"
+          namespaces: ableger.gvisor-test ableger.effects-test ableger.shell-test ableger.archive-test ableger.dvergr-test
+      - test:
+          name: foerster
+          gvisor: simvisor
+          aliases: ":foerster"
+          namespaces: ableger.foerster-test
+      - publish:
+          context: [clojars-deploy, github-token, docker-deploy]
+          filters: {branches: {only: main}}
+          requires: [jars, machines-simvisor, machines-official, foerster]

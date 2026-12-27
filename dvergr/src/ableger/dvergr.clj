@@ -117,7 +117,7 @@
               lost? (and before (or (= :lost r) (and (= :ended r) (#{:ended :lost} (attempt before ["true"])))))
               r (if lost?
                   (do (tell (if (and thawed? (not= :ended r)) no-longer
-                              "The programs that were still running here were ended, because the room was at a limit."))
+                                "The programs that were still running here were ended, because the room was at a limit."))
                       (spindel/update-in-world! world place dissoc :session)
                       (attempt nil argv))
                   r)]
@@ -167,7 +167,7 @@
           most (gvisor/disk-limit rt account)
           owner (Files/getAttribute (.toPath (io/file (if-let [[[from]] (seq binds)] from (System/getProperty "java.io.tmpdir")))) "unix:uid" (make-array LinkOption 0))
           work (future (try (gvisor/once! rt {:rootfs (:rootfs base) :mounts (merge (:mounts base) reads) :writes (into {} binds) :env env :cwd dir :uid owner :gid owner
-                                         :command argv :in (input in) :ms (or timeout-ms jail/default-timeout-ms) :account account :most most})
+                                              :command argv :in (input in) :ms (or timeout-ms jail/default-timeout-ms) :account account :most most})
                             (finally (deliver ended true))))]
       (loop []
         (let [r (failure #(deref work 100 nil) false)]

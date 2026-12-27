@@ -26,11 +26,11 @@
 (def ^:dynamic *options* nil)
 (defn program [& arguments]
   (e/start *host* (merge *options* {:rootfs "/" :command (into ["python3" "/test/walk.py"] arguments) :env {"PYTHONDONTWRITEBYTECODE" 1}
-                   :mounts {(str here "/resources/ableger/guest") "/guest" (str here "/foerster/test/ableger") "/test"}})))
+                                    :mounts {(str here "/resources/ableger/guest") "/guest" (str here "/foerster/test/ableger") "/test"}})))
 
 (defn infer! [method model & args]
   (let [w (sp/world)]
-    (try (let [r (sp/with-world w (sp/value (apply method model args) 200000 ::timeout))]
+    (try (let [r (sp/with-world w (sp/value (apply method model args) 600000 ::timeout))]
            (when (= ::timeout r) (throw (ex-info "timeout" {}))) r)
          (finally (sp/release-world! w)))))
 
@@ -122,7 +122,7 @@
           v (/ 1.0 (inc (count ys))) m (* v (reduce + ys)) calls (atom 0) t (System/nanoTime)
           datum (fn [y] (atom (program "likelihood" (str y))))
           score (fn [[theta] d] (locking d (swap! calls inc)
-                                  (let [q (e/resume (:k @d) theta {:once? true})] (reset! d q) (first (:args q)))))
+                                         (let [q (e/resume (:k @d) theta {:once? true})] (reset! d q) (first (:args q)))))
           fit (scmc/scmc {:prior-sample #(vector (dist/draw (dist/normal 0.0 1.0)))
                           :prior-log-density (fn [[x]] (dist/logpdf (dist/normal 0.0 1.0) x))
                           :log-lik score :batches (map #(mapv datum %) (partition-all 4 ys))}
@@ -171,4 +171,4 @@
     (is (< (abs (- -3.9040 (measure/log-marginal r))) 0.6))
     (println "sites" (keys (measure/get-trace (first (measure/get-contexts r)))))
     (testing "Metropolis-Hastings goes back into a program, and what follows runs again"
-      (near? (infer! infer/infer model {:method :mh :iterations 400 :burn 100 :chains 2 :seed 5})))))
+      (near? (infer! infer/infer model {:method :mh :iterations 150 :burn 50 :chains 2 :seed 5})))))

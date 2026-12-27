@@ -1,11 +1,12 @@
 #!/bin/sh
-# Run the tests in a container that may create sandboxes. RUNSC_DIR is an unpacked gVisor release, JDK a Java home.
+# Run the tests in a container that may create sandboxes. RUNSC_DIR is an unpacked gVisor release (see fetch-gvisor.sh), JDK a Java home.
 # Arguments: test namespaces. ALIASES adds deps aliases, ARCHIVE a konserve store, INCREMENTAL=1 needs a gVisor with incremental checkpoints.
 set -e
 cd "$(dirname "$0")/.."
 [ $# = 0 ] && set -- ableger.gvisor-test ableger.effects-test ableger.shell-test
+N=$(nproc); [ "$N" -lt 8 ] || N=8
 CP=${CP:-$(clojure -A:test$ALIASES -Spath)}
-exec docker run --rm --memory "${MEM:-8g}" --cpus 8 --network ${NET:-none} \
+exec docker run --rm --memory "${MEM:-8g}" --cpus "${CPUS:-$N}" --network ${NET:-none} \
   --security-opt seccomp=unconfined --security-opt apparmor=unconfined --security-opt systempaths=unconfined \
   --cap-add SYS_ADMIN --cap-add SYS_PTRACE --cap-add NET_ADMIN \
   -v "$PWD:/w:ro" -v "$HOME/.m2:$HOME/.m2:ro" -v "$HOME/.gitlibs:$HOME/.gitlibs:ro" -v "$RUNSC_DIR:/gvisor:ro" -v "$JDK:/jdk:ro" ${MOUNTS:-} -v /tmp -w /w \

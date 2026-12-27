@@ -4,11 +4,25 @@
            :repl {:extra-deps {nrepl/nrepl {:mvn/version "1.3.1"}}}
            ;; Programs of Dvergr rooms, with a Dvergr that has `capacity/provide!`
            :dvergr {:extra-paths ["dvergr/src" "dvergr/test"]
-                    :extra-deps {org.replikativ/dvergr {:mvn/version "0.2.449"}}}
+                    :extra-deps {org.replikativ/dvergr {:mvn/version "0.2.449"}
+                                 ;; 0.8.2042, which Dvergr gets by itself, does not compile with its core.async
+                                 org.replikativ/datahike {:mvn/version "0.8.2050"}
+                                 org.replikativ/scriptum {:mvn/version "0.1.34"}}}
            ;; Saved machines in any konserve store, such as S3
            :konserve {:extra-paths ["konserve/src" "konserve/test"]
                       :extra-deps {org.replikativ/konserve {:mvn/version "0.9.427"}
                                    org.replikativ/konserve-s3 {:mvn/version "0.1.50"}}}
-           ;; Foerster models from programs in machines. A library of its own once this is published.
+           ;; Foerster models from programs in machines. As a library: org.replikativ/ableger-foerster
            :foerster {:extra-paths ["foerster/src" "foerster/test"]
-                      :extra-deps {org.replikativ/foerster {:git/url "https://github.com/replikativ/foerster.git" :git/sha "b7f1968c30c1d6cc126090204d53c0ab28860262"}}}}}
+                      :extra-deps {org.replikativ/foerster {:mvn/version "0.2.171"}}}
+           :build {:deps {io.github.clojure/tools.build {:mvn/version "0.10.5"}
+                          slipset/deps-deploy {:mvn/version "0.2.2"}
+                          io.github.borkdude/gh-release-artifact {:git/sha "b946558225a7839f6a0f644834e838e190dc2262"}
+                          babashka/babashka.curl {:mvn/version "0.1.2"}
+                          babashka/fs {:mvn/version "0.3.17"}
+                          cheshire/cheshire {:mvn/version "5.11.0"}}
+                   :ns-default build}
+           :format {:extra-deps {cljfmt/cljfmt {:mvn/version "0.9.2"}}
+                    :main-opts ["-m" "cljfmt.main" "check" "build.clj" "src" "test" "dvergr" "foerster" "konserve" "dev"]}
+           :ffix {:extra-deps {cljfmt/cljfmt {:mvn/version "0.9.2"}}
+                  :main-opts ["-m" "cljfmt.main" "fix" "build.clj" "src" "test" "dvergr" "foerster" "konserve" "dev"]}}}

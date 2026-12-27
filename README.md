@@ -1,12 +1,20 @@
 # Ableger
 
+[![Clojars Project](https://img.shields.io/clojars/v/org.replikativ/ableger.svg)](https://clojars.org/org.replikativ/ableger)
+[![CircleCI](https://circleci.com/gh/replikativ/ableger.svg?style=shield)](https://circleci.com/gh/replikativ/ableger)
+[![Slack](https://img.shields.io/badge/slack-join_chat-brightgreen.svg)](https://clojurians.slack.com/archives/CB7GJAN0L)
+
 Linux machines as immutable values, on [gVisor](https://gvisor.dev), and programs in them whose
 effects are answered outside. A frozen machine has its files, its processes and their memory, and
 any number of copies can go on from it. (An Ableger is a cutting: a piece of a plant that grows on
 by itself.)
 
-**This is early.** Names and formats will change, nothing is released, and it has run on one kind of
-computer only: Linux on x86-64.
+**This is early.** Names and formats will change, and it has run on one kind of computer only: Linux on
+x86-64.
+
+Each layer is a library on Clojars, all with the same version. Take `org.replikativ/ableger`, and
+`ableger-konserve`, `ableger-foerster` or `ableger-dvergr` for what you use it with. It also needs a
+gVisor: `dev/fetch-gvisor.sh simvisor <new directory>` downloads one, see [gVisor](#gvisor).
 
 | Layer | Namespace | What it gives |
 |---|---|---|
@@ -213,10 +221,22 @@ Some distributions allow the former only to programs with an AppArmor profile.
 - One process writes to an archive at a time.
 - `m/step` results stay until they are discarded.
 
-Tests: `RUNSC_DIR=… JDK=… dev/test.sh`, and `ALIASES=:foerster dev/test.sh ableger.foerster-test`,
-`ALIASES=:konserve dev/test.sh ableger.archive-test`
-(needs Docker). `dev/run.sh` runs a script the same way, and `dev/repl.sh` opens an nREPL on
-port 47888 with a runtime and a host ready.
+## Development
+
+Tests need Docker, Java and a gVisor. They run in a container that may create sandboxes:
+
+```sh
+dev/fetch-gvisor.sh simvisor ~/simvisor
+export RUNSC_DIR=~/simvisor INCREMENTAL=1 JDK=$JAVA_HOME
+dev/test.sh                                              # machines, effects, shell
+ALIASES=:foerster dev/test.sh ableger.foerster-test
+ALIASES=:dvergr:konserve dev/test.sh ableger.archive-test ableger.dvergr-test
+ALIASES=:foerster dev/repl.sh                            # nREPL on port 47888, with a runtime and a host
+```
+
+Without `INCREMENTAL` they run on an official gVisor too. `dev/run.sh` runs a script the same way.
+`clojure -M:ffix` formats the code. CI tests every pull request, and publishes every commit on `main`
+as a version of its own.
 
 ## License
 
