@@ -78,6 +78,33 @@
     (is (= "65534" (out (sh "id -u"))))
     (is (not (zero? (:exit (sh "echo x > /etc/x")))))))
 
+(deftest a-step-can-have-sockets-of-its-own
+  (let [store (str (Files/createTempDirectory "sockets" (make-array FileAttribute 0)))
+        rt (m/open-runtime {:runsc (System/getenv "RUNSC") :store store :sockets? true :cgroup (System/getenv "CGROUP") :flags ["--ignore-cgroups"]})
+        listen (fn [name word]
+                 (let [server (doto (java.nio.channels.ServerSocketChannel/open java.net.StandardProtocolFamily/UNIX)
+                                (.bind (java.net.UnixDomainSocketAddress/of (.toPath (io/file (m/socket-dir rt name) "s")))))]
+                   (.setWritable (io/file (m/socket-dir rt name) "s") true false)
+                   (.start (Thread/ofVirtual)
+                           #(try (while true (with-open [c (.accept server)] (.write c (java.nio.ByteBuffer/wrap (.getBytes ^String word)))))
+                                 (catch java.nio.channels.ClosedChannelException _)))
+                   server))
+        ask ["python3" "-c" "import socket; s=socket.socket(socket.AF_UNIX); s.connect('/network/s'); print(s.recv(9).decode())"]
+        rights #(m/step rt % {:seed :same :keep? false :command ["sh" "-c" "grep CapEff /proc/self/status | cut -f2; cat /dev/made; id -u"]})]
+    (try
+      (with-open [_ (listen "room" "account") _ (listen "one" "first") _ (listen "two" "second")]
+        (let [machine (m/boot! rt {:rootfs "/" :command ["sleep" "1000"] :account "room" :network "one"
+                                   :setup [{:command ["sh" "-c" "grep CapEff /proc/self/status | cut -f2 > /dev/made; id -u >> /dev/made"] :capabilities ["CAP_SYS_ADMIN"]}]
+                                   :ready ["test" "-S" "/network/s"]})
+              step #(m/step rt %1 (merge {:seed :same :command ask} %2))
+              r (step machine {:network "two"})]
+          (is (= ["second" "account" "first"] (map out [r (step (:machine r) {}) (step machine {:network "one"})])))
+          (is (= "0000000000000000\n0000000000200000\n0\n65534" (out (rights machine))) "only the setup has rights")
+          (is (= {:account "room"} (select-keys (m/about rt (:machine r)) [:account])) "the account stays")
+          (is (= ::m/runtime (failure #(m/boot! rt {:rootfs "/" :command ["sleep" "9"] :setup [{:command ["false"]}]}))))))
+      (is (= ::m/no-sockets (failure #(m/step *rt* *root* {:seed :same :network "x" :command ["true"]}))))
+      (finally (m/close-runtime! rt)))))
+
 (deftest after-a-crash
   (let [store (str *store* "-crash")
         cmd ["java" "-cp" (System/getProperty "java.class.path") "clojure.main" "-e"

@@ -176,7 +176,12 @@ to powers: there a program must return the same score each time.
 Machines have no network card. What they reach, they reach through sockets, and a process of the host decides
 where these lead. With `:sockets? true`, the machines of an account see the Unix sockets in
 `(m/socket-dir rt account)` at `/network`. The sockets belong to the account: a machine that is loaded for
-another one finds those of that one, or none.
+another one finds those of that one, or none. `:network "name"` in the options of `boot!` or `step` gives one machine
+or one step the sockets in `(m/socket-dir rt "name")` instead, while its account still pays for it.
+
+`:setup [{:command [...] :capabilities ["CAP_SYS_ADMIN"]}]` of `boot!` runs commands that you trust as root with these
+rights, before anything else asks the machine. A program that they leave running can offer the rest a file system, for
+example, without giving them rights. Such a program goes on in copies with simVisor only: gVisor ends it at a restore.
 
 Most programs know proxies instead, at an address with a port. `:gate` of `ableger.shell/run` makes a socket
 available as a port in the machine. [Dvergr](https://github.com/replikativ/dvergr) has a proxy for it, and any
