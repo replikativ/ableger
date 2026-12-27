@@ -11,7 +11,7 @@
    the Unix sockets of its account, where a runtime has `:sockets?`.
 
    With a `:cgroup`, sandboxes belong to accounts. The sandboxes of an account share its
-   memory limit, which the kernel holds: one that takes more is killed as a whole, and what
+   memory limit. When they reach it, the one that holds most is ended as a whole, and what
    it was copied from stays.
 
    `save!` keeps a machine under a name for a later process; `load!` gives it back."
@@ -84,6 +84,9 @@
 
 ;; Accounts: a control group for each under the `:cgroup` of the runtime, and in it one for
 ;; each sandbox. The limit is the outer one's, so it holds for all of them together.
+;; The kernel keeps it, but may end several sandboxes where one is enough: it goes on to the
+;; next before the memory of the first is free. So it slows them down shortly before the limit
+;; (`memory.high`), and there `relieve!` ends one after the other.
 
 (defn- group ^File [{:keys [cgroup]} account]
   (when-not cgroup (throw (ex-info "This runtime has no :cgroup, so it cannot limit an account" {:type ::no-accounts})))
@@ -94,9 +97,45 @@
 (defn- value [^File group file]
   (let [f (io/file group file)] (when (.exists f) (let [s (str/trim (slurp f))] (when-not (= "max" s) (parse-long s))))))
 
+(def ^:private margin "How far below its limit an account is relieved, at most." (* 16 1024 1024))
+
 (defn- write-limit! [g memory]
-  (spit (io/file g "memory.swap.max") (if memory "0" "max"))
-  (spit (io/file g "memory.max") (str (or memory "max"))))
+  (let [high (when memory (- memory (min margin (quot memory 16)))) end (+ (System/nanoTime) 5000000000)]
+    (spit (io/file g "memory.swap.max") (if memory "0" "max"))
+    (spit (io/file g "memory.high") (str (or high "max")))
+    ;; a lower limit: leave `relieve!` some time to end only as many as it takes
+    (while (and high (<= high (or (value g "memory.current") 0)) (< (System/nanoTime) end)) (Thread/sleep 10))
+    (spit (io/file g "memory.max") (str (or memory "max")))))
+
+(defn- relieve!
+  "When the account with the control group `g` is about to be full, end the sandbox in it that holds most.
+   While one that was ended is not gone, nothing else happens."
+  [{:keys [groups ended]} ^File g]
+  (let [full? #(when-let [high (value g "memory.high")]
+                 (let [over (- (or (value g "memory.current") 0) high)] (when (<= 0 over) over)))
+        leaving? (fn [[id ^File sandbox]]
+                   (and (@ended id) (.exists sandbox) (str/includes? (slurp (io/file sandbox "cgroup.events")) "populated 1")))]
+    (when-let [over (full?)]
+      (let [mine (filter #(= g (.getParentFile ^File (val %))) @groups)]
+        (when-not (some leaving? mine)
+          ;; files that the kernel only keeps for speed can go first; it refuses when there are not enough
+          (try (spit (io/file g "memory.reclaim") (str (+ over 1048576))) (catch java.io.IOException _))
+          (when (full?)
+            (when-let [[id sandbox] (->> mine (remove #(@ended (key %))) (sort-by #(- (or (value (val %) "memory.current") 0))) first)]
+              (swap! ended conj id)
+              (spit (io/file sandbox "cgroup.kill") "1"))))))))
+
+(defn- watch-accounts!
+  "Relieve full accounts for as long as the runtime is open."
+  [{:keys [groups ^FileChannel channel] :as rt}]
+  (doto (Thread. ^Runnable (fn []
+                             (while (.isOpen channel)
+                               (doseq [g (distinct (map #(.getParentFile ^File %) (vals @groups)))]
+                                 ;; groups come and go meanwhile
+                                 (try (relieve! rt g) (catch java.io.IOException _)))
+                               (Thread/sleep 50)))
+                 "ableger-accounts")
+    (.setDaemon true) .start))
 
 (defn- open-group! ^File [{:keys [account-memory account-cpus] :as rt} account]
   (let [g (group rt account)]
@@ -110,8 +149,8 @@
 
 (defn limit!
   "Let the sandboxes of `account` hold at most `memory` bytes together, nil for the runtime's
-   `:account-memory`. It holds at once for those that run. When they already hold more, the
-   kernel ends some."
+   `:account-memory`. It holds at once for those that run. When they already hold more, those
+   that hold most are ended, one after the other."
   [{:keys [account-memory] :as rt} account memory]
   (write-limit! (open-group! rt account) (or memory account-memory))
   nil)
@@ -161,16 +200,17 @@
 
 (defn killed?
   "Whether the sandbox `id` was ended because its account was full, or closed."
-  [{:keys [groups]} id]
+  [{:keys [groups ended]} id]
   (when-let [^File g (get @groups id)]
     (let [f (io/file g "memory.events")]
-      (or (not (.exists g)) (boolean (and (.exists f) (re-find #"(?m)^oom_kill [1-9]" (slurp f))))))))
+      (or (contains? @ended id) (not (.exists g)) (boolean (and (.exists f) (re-find #"(?m)^oom_kill [1-9]" (slurp f))))))))
 
-(defn- remove-sandbox! [{:keys [groups] :as rt} id]
+(defn- remove-sandbox! [{:keys [groups ended] :as rt} id]
   (run-process (runsc rt "delete" "-force" id) {:ms 30000})
   (when-let [g (and groups (get @groups id))]
     (remove-group! g)
-    (swap! groups dissoc id)))
+    (swap! groups dissoc id)
+    (swap! ended disj id)))
 
 (defn- sandboxes [rt]
   (->> (:out (runsc! rt "list sandboxes" {} "list" "-quiet")) str/split-lines (remove str/blank?)))
@@ -200,7 +240,7 @@
     (let [channel (.getChannel (java.io.RandomAccessFile. (io/file store "lock") "rw"))
           lock (try (.tryLock channel) (catch java.nio.channels.OverlappingFileLockException _ nil))]
       (when-not lock (.close channel) (throw (ex-info "Another runtime uses this store" {:type ::in-use :store (str store)})))
-      (let [rt (assoc opts :machines machines :saved saved :work work :state state :sockets sockets :channel channel :groups (atom {}) :disk-limits (atom {}) :reserved (atom {}))
+      (let [rt (assoc opts :machines machines :saved saved :work work :state state :sockets sockets :channel channel :groups (atom {}) :ended (atom #{}) :disk-limits (atom {}) :reserved (atom {}))
             version (first (str/split-lines (:out (run-process [(:runsc opts) "--version"] {}))))]
         (run! #(remove-sandbox! rt %) (sandboxes rt))
         (run! delete-tree! (concat (.listFiles work) (when sockets (.listFiles sockets))))
@@ -208,7 +248,8 @@
         (when cgroup
           (doseq [^File g (.listFiles (io/file cgroup)) :when (str/starts-with? (.getName g) "a-")]
             (close-account! rt (subs (.getName g) 2)))
-          (spit (io/file cgroup "cgroup.subtree_control") (if (:account-cpus opts) "+memory +cpu" "+memory")))
+          (spit (io/file cgroup "cgroup.subtree_control") (if (:account-cpus opts) "+memory +cpu" "+memory"))
+          (watch-accounts! rt))
         (assoc rt :version version)))))
 
 (defn close-runtime! [rt]

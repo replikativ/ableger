@@ -51,8 +51,9 @@ With `:cgroup`, a directory of control groups that belongs to the runtime, machi
 ```
 
 `:account-memory` and `:account-cpus` of the runtime are what an account gets by itself.
-The kernel holds the limit for all sandboxes of the account together. A sandbox that takes more is
-ended with `:ableger.gvisor/memory`, and the machine it was copied from can go on. Programs see the
+The limit is for all sandboxes of the account together, and the kernel holds it. Shortly before it, at
+most 16 MB, the sandbox that holds most is ended with `:ableger.gvisor/memory`, and more only if that is not
+enough. The machine it was copied from can go on. Programs see the
 limit as the memory of their computer.
 
 ### Saving
