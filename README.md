@@ -17,6 +17,18 @@ computer only: Linux on x86-64.
 
 Foerster needs the effects, all others need only the machines.
 
+## Where it belongs
+
+[Foerster](https://github.com/replikativ/foerster) decides which copies to make, what they weigh and
+which go on. Its models normally run in worlds of [Spindel](https://github.com/replikativ/spindel),
+which fork inside one process and cost little. Ableger adds machines for programs that exist already
+and that nobody wants to port first. A machine is a value in such a world: worlds that fork share it, and
+a copy is made only when one of them goes on with the program. A model can do most of its work in Clojure
+and use a machine for single steps, such as running tests.
+
+Below is gVisor, or simVisor, our fork of it, which makes copies cheaper and random numbers repeatable.
+It knows nothing about inference. See [gVisor](#gvisor).
+
 ## Machines
 
 ```clojure
@@ -98,6 +110,14 @@ message. What nobody can reach any more is given back.
 (infer/smc-infer (ableger.foerster/model q) 100)
 ```
 
+Tests compare SMC, resample-move, SMCP3, Metropolis-Hastings and core sets (SCMC) with exact answers.
+Particle Gibbs and PGAS have not been tried with machines. There are no gradients through a program, so
+HMC and NUTS cannot move its choices.
+
+A choice is addressed by the `id` that the program gives it, or else by its position in the order of
+questions. Give ids where the control flow depends on earlier choices: methods that change one choice and
+keep the others, such as Metropolis-Hastings, find the others by their addresses.
+
 The inference decides what is copied. A particle that goes on in its own world, from a site
 the method did not keep, continues its sandbox. SMC freezes only ancestors with several
 children; Metropolis-Hastings freezes the choices it may return to.
@@ -160,7 +180,7 @@ this for a server, and its `:save!` and `:load!` let the programs of a room outl
 ## gVisor
 
 Released versions work, and save and load all memory of a machine each time. `:incremental? true` saves
-only what changed and lets copies share memory. It needs our [experimental fork of
+only what changed and lets copies share memory. It needs simVisor, our [experimental fork of
 gVisor](https://github.com/replikativ/gvisor/blob/layers/LAYERS.md), at
 [release-20261224.0-layers.1](https://github.com/replikativ/gvisor/releases/tag/release-20261224.0-layers.1),
 which has a build for x86-64. Copies of one machine can then learn from access times which of its memory
