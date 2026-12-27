@@ -188,6 +188,24 @@
     (m/forget! *rt* "x")
     (is (nil? (m/saved *rt* "x")))))
 
+(deftest a-machine-is-saved-only-where-there-is-room
+  (let [mb 1048576
+        a (m/boot! *rt* {:rootfs "/" :command ["python3" "/t/guest.py"] :mounts {here "/t"} :env {"MB" 32} :account "room" :ready (say "total")})
+        type #(try (%) :fits (catch clojure.lang.ExceptionInfo e (:type (ex-data e))))]
+    (testing "many at once pass the limit by no more than the memory limit"
+      (m/limit! *rt* "room" (* 400 mb))
+      (m/limit-disk! *rt* "room" 1000)
+      (let [batch #(doall (pmap (fn [n] (type (fn [] (go a ["add" n])))) (range 12)))
+            rs (concat (batch) (batch) (batch)) held (:held (m/disk *rt* "room"))]
+        (is (<= held (+ 1000 (* 400 mb))) (str held))
+        (is (every? (set rs) [:fits ::m/no-disk]) (pr-str rs))
+        (is (empty? @(:reserved *rt*)) "nothing stays reserved")))
+    (testing "nobody gets what has to stay free, and the machine is good afterwards"
+      (m/limit-disk! *rt* "room" nil)
+      (is (= ::m/no-disk (binding [*rt* (assoc *rt* :disk-reserve (quot Long/MAX_VALUE 2))] (type #(go a ["add" 1])))))
+      (is (= :fits (type #(go a ["add" 1])))))
+    (run! #(when (= "room" (:account (m/about *rt* %))) (m/discard! *rt* %)) (m/machines *rt*))))
+
 (deftest what-machines-share-counts-once-on-disk
   (when (:incremental? *rt*)
     (let [size (fn [] (m/disk *rt* "disk")) boot #(m/boot! *rt* {:rootfs "/" :command ["python3" "/t/guest.py"] :mounts {here "/t"} :env {"MB" 32} :account "disk"

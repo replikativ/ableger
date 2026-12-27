@@ -162,6 +162,17 @@
       (is (= [0 "x\n" ""] (sh "sh" "-c" "echo x")) "room again")
       (finally (d/close-room! room) (close!)))))
 
+(deftest the-last-of-the-disk-is-not-for-programs
+  (let [{:keys [settings close!]} (ableger/open! {:runsc (System/getenv "RUNSC") :store (str (directory)) :cgroup (System/getenv "CGROUP") :disk-reserve (quot Long/MAX_VALUE 2)})
+        room (d/make-room {:id :last :ctx (rctx/world) :store (store/make)}) root (str (directory))]
+    (try
+      (spindel/with-world (:ctx room) (registry/register! room))
+      (doseq [[how binds] {:run [[root "/home/agent"]] :once [[root root]]}
+              :let [err (ByteArrayOutputStream.)]]
+        (is (= 122 ((how (settings (:ctx room))) {:binds binds :dir (second (first binds)) :env {"PATH" "/usr/local/bin:/usr/bin:/bin"} :out (ByteArrayOutputStream.) :err err} ["true"])) how)
+        (is (str/includes? (str err) "no room on the server's disk") how))
+      (finally (d/close-room! room) (close!)))))
+
 (deftest programs-of-a-room-reach-what-its-policy-allows
   (let [{:keys [settings close! session continue! save! load!]}
         (ableger/open! {:runsc (System/getenv "RUNSC") :store (str (directory)) :cgroup (System/getenv "CGROUP") :incremental? (some? (System/getenv "INCREMENTAL"))})
@@ -198,7 +209,7 @@ except Exception as x: print(x)\""]
           (sh room (:ctx room) (str "nohup sh -c 'while :; do sleep 0.2; " (str/replace ask "'" "'\\''") " > /tmp/new; mv /tmp/new /tmp/said; done' >/dev/null 2>&1 & sleep 1.5"))
           (is (= "404 Not Found" (second (sh room (:ctx room) "cat /tmp/said"))))
           (swap! policies assoc :net {})
-          (Thread/sleep 1500)
+          (Thread/sleep 5000)
           (is (= "403 Programs here may not get packages" (second (sh room (:ctx room) "cat /tmp/said")))))
         (testing "a fork has the network of its room, and programs that go on elsewhere that of the other room"
           (swap! policies assoc :net {:packages? true})

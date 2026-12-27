@@ -58,13 +58,15 @@
 (defn- end! [{:keys [rt ^Semaphore slots]} live]
   (try (gvisor/end! rt live) (finally (.release slots))))
 
+(defn- lost [] (ex-info "The program was ended while it waited: its account was full" {:type ::lost}))
+
 (defn- frozen!
   "The machine of `state`, frozen now if it was not. Nil when it has none and no sandbox."
   [{:keys [rt] :as host} state]
   (or (:machine @state)
       (when-let [live (:live @state)]
         (when (gvisor/killed? rt (:id live))
-          (throw (ex-info "The program was ended while it waited: its account was full" {:type ::lost})))
+          (throw (lost)))
         (let [machine (few-at-once host #(gvisor/freeze-live! rt live))]
           (count! host :freezes)
           (swap! state assoc :machine machine)
@@ -84,7 +86,9 @@
                      (when-let [state (first (.keySet waiting))] (.remove waiting state) state))]
     (locking state
       (when-let [live (:live @state)]
-        (try (frozen! host state) (catch clojure.lang.ExceptionInfo e (when-not (= ::lost (:type (ex-data e))) (throw e))))
+        ;; one that has no room on the disk is lost: somebody else needs the sandbox
+        (try (frozen! host state) (catch clojure.lang.ExceptionInfo e
+                                    (if (#{::lost ::gvisor/no-disk} (:type (ex-data e))) (swap! state assoc :lost? true) (throw e))))
         (swap! state dissoc :live)
         (end! host live)
         (count! host :evictions)))
@@ -176,7 +180,7 @@
         (locking state
           (let [machine (if once? (:machine @state) (frozen! host state)) live (:live @state)]
             (when-not (or live machine)
-              (throw (ex-info "This continuation was resumed with :once?, or discarded" {:type ::used})))
+              (throw (if (:lost? @state) (lost) (ex-info "This continuation was resumed with :once?, or discarded" {:type ::used}))))
             (when live (waits-no-more! host state) (swap! state dissoc :live))
             [live machine]))]
     (if live

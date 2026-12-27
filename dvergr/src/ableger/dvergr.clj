@@ -71,6 +71,9 @@
 (def ^:private no-longer
   "The programs that were still running here ended when the server was restarted, because they no longer fit it. Start them again if you need them.")
 
+(def ^:private no-disk
+  "There is no room on the server's disk for this command. An admin of the server has to make some, or the owner of the room ends its programs.")
+
 (defn- failure
   "What `f` answers, `:ended` when its machine took too much memory, or `:lost` when that has no
    room to start or was ended before. A `thawed?` one may not start on this server any more."
@@ -80,6 +83,7 @@
                (case (:type (ex-data e))
                  ::gvisor/memory :ended
                  ::gvisor/too-much :too-much
+                 ::gvisor/no-disk :no-disk
                  (::gvisor/no-room ::effects/lost) :lost
                  ::gvisor/runtime (if thawed? :lost (throw e))
                  (throw e))))))
@@ -113,13 +117,14 @@
               lost? (and before (or (= :lost r) (and (= :ended r) (#{:ended :lost} (attempt before ["true"])))))
               r (if lost?
                   (do (tell (if (and thawed? (not= :ended r)) no-longer
-                              "The programs that were still running here were ended, because the room is at its memory limit."))
+                              "The programs that were still running here were ended, because the room was at a limit."))
                       (spindel/update-in-world! world place dissoc :session)
                       (attempt nil argv))
                   r)]
           ;; what a command did that was stopped is not in the world: the session before it stays
           (case r
             ::stopped 130
+            :no-disk (do (tell no-disk) 122)
             ::full
             (do (tell "The programs of this room are at their limit on disk. End some with machine kill, or delete files that they wrote outside of the project with machine rm. Proposals and attempts that are open keep copies too.") 122)
             (:ended :lost)
@@ -170,6 +175,7 @@
           (cond (stopped turn) (do (future-cancel work) (deref ended 60000 nil) 130)
                 (= :too-much r) (do (say! err (.getBytes (str "Ended: this " (when most (str "takes more than the " (quot most 1048576) " MB on disk that this room may use, or ")) "prints too much.\n"))) 1)
                 (nil? r) (recur)
+                (= :no-disk r) (do (say! err (.getBytes (str no-disk "\n"))) 122)
                 (keyword? r) (do (say! err (.getBytes "Ended: the programs of this room may not hold more memory.\n")) 137)
                 :else (do (say! out (.getBytes ^String (:out r) "UTF-8")) (say! err (.getBytes ^String (:err r) "UTF-8"))
                           (if (:timeout? r) 124 (:exit r)))))))))
@@ -301,7 +307,7 @@
 (defn open!
   "Let a server keep the programs of its rooms. `:runsc`, `:store` and `:cgroup` are needed, and all
    options are those of `gvisor/open-runtime`. A room gets 1 GB of memory, 10 GB on disk and two
-   processors by itself. `:archive`, the configuration of a konserve store, gets a copy of what is
+   processors by itself, and 2 GB of the disk stay free. `:archive`, the configuration of a konserve store, gets a copy of what is
    saved (`ableger.archive`). Answers with
 
      :settings   for a world, the `:run` and `:once` of its jail settings. With `:network`, a function that
@@ -318,7 +324,7 @@
   [{:keys [store cgroup runsc archive] :as opts}]
   (when-not (and store cgroup runsc)
     (throw (ex-info "Programs of rooms need :runsc, :store and :cgroup" {:type ::options})))
-  (let [rt (gvisor/open-runtime (-> (merge {:sockets? true :account-memory (* 1024 1048576) :account-disk (* 10 1024 1048576) :account-cpus 2} opts)
+  (let [rt (gvisor/open-runtime (-> (merge {:sockets? true :account-memory (* 1024 1048576) :account-disk (* 10 1024 1048576) :disk-reserve (* 2 1024 1048576) :account-cpus 2} opts)
                                     (update :flags #(into ["--ignore-cgroups"] %))))
         ;; nobody can name the machines of an earlier process
         _ (run! #(gvisor/discard! rt %) (gvisor/machines rt))

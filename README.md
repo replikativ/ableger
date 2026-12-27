@@ -68,7 +68,10 @@ same paths, and a processor with the features that it saw. After an update of th
 programs may have to start again.
 
 `m/disk` says what the machines of an account take on disk, each file once. At `:account-disk`, or what
-`m/limit-disk!` set, machines are saved in full, which lets go of files of earlier ones.
+`m/limit-disk!` set, machines are saved in full, which lets go of files of earlier ones, and whoever starts
+work should start no more. Each machine reserves its room before it is saved: an account passes its limit
+by no more than its memory limit, and `:disk-reserve` bytes of the disk stay free for all else. What does not fit
+throws `::m/no-disk`, and the sandbox runs on.
 
 ## Effects
 

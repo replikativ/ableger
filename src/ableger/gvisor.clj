@@ -116,13 +116,17 @@
   (write-limit! (open-group! rt account) (or memory account-memory))
   nil)
 
+(defn- held-by [^File g]
+  (let [stat (io/file g "memory.stat")
+        spare (or (when (.exists stat) (some-> (re-find #"(?m)^inactive_file (\d+)" (slurp stat)) second parse-long)) 0)]
+    (max 0 (- (or (value g "memory.current") 0) spare))))
+
 (defn usage
   "What the sandboxes of `account` hold now, in bytes: {:held :limit}, no `:limit` when there is none.
    Files that the kernel keeps only for speed, and drops when memory is needed, do not count."
   [rt account]
-  (let [g (group rt account) limit (value g "memory.max") stat (io/file g "memory.stat")
-        spare (or (when (.exists stat) (some-> (re-find #"(?m)^inactive_file (\d+)" (slurp stat)) second parse-long)) 0)]
-    (cond-> {:held (max 0 (- (or (value g "memory.current") 0) spare))} limit (assoc :limit limit))))
+  (let [g (group rt account) limit (value g "memory.max")]
+    (cond-> {:held (held-by g)} limit (assoc :limit limit))))
 
 (defn- remove-group! [^File g]
   (when (.exists g)
@@ -186,7 +190,7 @@
    it allows accounts, see `limit!`. `:account-memory` is the limit of an account that got none,
    in bytes; without it there is none. `:account-cpus` is how many processors the sandboxes of an account
    may use together, which needs the cpu controller. `:account-disk` is what the machines of an account may take
-   on disk, see `disk`. With `:sockets?`, machines find the sockets of their account, see `socket-dir`. What an earlier process left unfinished is removed.
+   on disk, see `disk`. `:disk-reserve` is how many bytes stay free on the disk of the store, whoever asks. With `:sockets?`, machines find the sockets of their account, see `socket-dir`. What an earlier process left unfinished is removed.
    One runtime per store at a time."
   [{:keys [store cgroup] :as opts}]
   (let [store (io/file store) machines (io/file store "machines") saved (io/file store "saved") work (io/file store "work") state (io/file store "state")
@@ -196,7 +200,7 @@
     (let [channel (.getChannel (java.io.RandomAccessFile. (io/file store "lock") "rw"))
           lock (try (.tryLock channel) (catch java.nio.channels.OverlappingFileLockException _ nil))]
       (when-not lock (.close channel) (throw (ex-info "Another runtime uses this store" {:type ::in-use :store (str store)})))
-      (let [rt (assoc opts :machines machines :saved saved :work work :state state :sockets sockets :channel channel :groups (atom {}) :disk-limits (atom {}))
+      (let [rt (assoc opts :machines machines :saved saved :work work :state state :sockets sockets :channel channel :groups (atom {}) :disk-limits (atom {}) :reserved (atom {}))
             version (first (str/split-lines (:out (run-process [(:runsc opts) "--version"] {}))))]
         (run! #(remove-sandbox! rt %) (sandboxes rt))
         (run! delete-tree! (concat (.listFiles work) (when sockets (.listFiles sockets))))
@@ -305,9 +309,10 @@
 (defn disk-limit "In bytes, nil for none." [{:keys [disk-limits account-disk]} account] (get @disk-limits account account-disk))
 
 (defn disk
-  "What the machines of `account` take on disk now, in bytes: {:held :limit}. Nothing stops a
-   freeze at the limit: from there on machines are saved in full, so that they let go of
-   the memory of earlier ones, and whoever starts work should not start more."
+  "What the machines of `account` take on disk now, in bytes: {:held :limit}. Whoever starts work
+   should start no more at the limit. A freeze may pass it by as much as the account may hold in memory, so that what
+   runs can be tidied up or put aside, and never by more: then it throws `::no-disk`. From the
+   limit on machines are saved in full, which lets go of the memory of earlier ones."
   [rt account]
   (let [limit (disk-limit rt account)]
     (cond-> {:held (held-on-disk rt account)} limit (assoc :limit limit))))
@@ -316,12 +321,43 @@
   (boolean (when-let [limit (and account (disk-limit rt account))]
              (<= limit (:held (disk rt account))))))
 
+(defn- free [directory] (.getUsableSpace (io/file directory)))
+
+(defn- reserve!
+  "Whether `bytes` more for `account` fit, which are then reserved as `id`."
+  [{:keys [reserved store disk-reserve] :as rt} id account bytes]
+  (locking reserved
+    (let [now (vals @reserved) sum #(reduce + 0 (map :bytes %))
+          limit (when account (disk-limit rt account))
+          most (when limit (when-let [memory (value (group rt account) "memory.max")] (+ limit memory)))]
+      (when (and (or (nil? most) (<= (+ (held-on-disk rt account) (sum (filter #(= account (:account %)) now)) bytes) most))
+                 (or (nil? disk-reserve) (<= (+ disk-reserve (sum now) bytes) (free store))))
+        (swap! reserved assoc id {:account account :bytes bytes})
+        true))))
+
+(defn- no-disk [account] (ex-info "There is no room on the disk for this machine" {:type ::no-disk :account account}))
+
+(def ^:private beside-memory "What a machine has on disk beside the memory of its programs, at most." (* 32 1024 1024))
+
+(defn- with-room
+  "Call `(f incremental?)`, which freezes the sandbox `id` that continues from the machine in `parent`,
+   with room on the disk for all that it can write."
+  [{:keys [groups reserved] :as rt} id account ^File parent f]
+  (let [part (+ beside-memory (if-let [g (get @groups id)] (held-by g) 0))
+        ;; memory that it did not touch yet is only in the files of its parent
+        ways (cond-> [[false (+ part (if (and parent (:incremental? rt)) (reduce + (map #(.length ^File %) (image-files parent))) 0))]]
+               (and (:incremental? rt) parent (< (count (bases parent)) max-bases)) (conj [true part]))
+        ways (if (disk-full? rt account) ways (rseq ways))
+        fits #(some (fn [[incremental? bytes]] (when (reserve! rt id account bytes) [incremental?])) ways)
+        ;; machines that nobody can reach any more go when the collector finds that out
+        [incremental?] (or (fits) (do (System/gc) (Thread/sleep 300) (fits)) (throw (no-disk account)))]
+    (try (f incremental?) (finally (swap! reserved dissoc id)))))
+
 (defn- freeze!
   "Freeze the sandbox `id` as a machine, which ends it unless `:running?`. The machine
-   exists once its directory has its name, so an interrupted freeze leaves none."
-  [rt id ^File bundle about {:keys [ms ^File parent running?] :or {ms 120000}}]
-  (let [incremental? (and (:incremental? rt) parent (< (count (bases parent)) max-bases) (not (disk-full? rt (:account about))))
-        part (io/file (:work rt) (str id ".part")) new (str (random-uuid))]
+   exists once its directory has its name, so an interrupted freeze leaves none. See `with-room`."
+  [rt id ^File bundle about {:keys [ms ^File parent running? incremental?] :or {ms 120000}}]
+  (let [part (io/file (:work rt) (str id ".part")) new (str (random-uuid))]
     (.mkdirs part)
     (try
       (apply runsc! rt "freeze the machine" {:ms ms}
@@ -381,7 +417,7 @@
           (when (< until (System/currentTimeMillis))
             (throw (ex-info "The machine did not become ready" {:type ::not-ready})))
           (Thread/sleep 100)))
-      (freeze! rt id bundle {:reseed reseed :account account} {}))))
+      (with-room rt id account nil (fn [_] (freeze! rt id bundle {:reseed reseed :account account} {}))))))
 
 (defn- tree-size
   "Bytes of the files below `directory`, without following links. What goes meanwhile does not count."
@@ -407,7 +443,9 @@
             r (run-process (join-group rt id account (apply runsc fast ["run" "-bundle" bundle id])) {:ms (or ms 60000) :in in :limit limit
                             :check (fn [output]
                                      (when (or (< (* 100 limit) output) (and most (< most (reduce + (map tree-size (keys writes))))))
-                                       (throw (ex-info "The program wrote too much" {:type ::too-much}))))})]
+                                       (throw (ex-info "The program wrote too much" {:type ::too-much})))
+                                     (when-let [reserve (:disk-reserve rt)]
+                                       (when (some #(< (free %) reserve) (cons bundle (keys writes))) (throw (no-disk account)))))})]
         (when (killed? rt id) (throw (full rt account false)))
         r))))
 
@@ -451,7 +489,8 @@
           (when (killed? rt id) (throw (full rt account true)))
           (when (:timeout? r) (throw (ex-info "The command took too long" {:type ::timeout :out (:out r)})))
           (cond-> (dissoc r :timeout?)
-            keep? (assoc :machine (freeze! rt id bundle {:reseed reseed :account account :parent (:id machine)} {:parent dir}))))))))
+            keep? (assoc :machine (with-room rt id account dir
+                                    #(freeze! rt id bundle {:reseed reseed :account account :parent (:id machine)} {:parent dir :incremental? %})))))))))
 
 (defn machines [rt] (into #{} (map (fn [^File f] {:id (.getName f)})) (.listFiles ^File (:machines rt))))
 
@@ -635,10 +674,12 @@
   [rt {:keys [id ^File bundle about in]}]
   (locking in
     (let [parent (io/file bundle "parent") before (io/file bundle "before")]
-      ;; if this fails, it is unknown what the sandbox continues from, and the next machine is saved in full
-      (when (.exists parent) (.renameTo parent before))
-      (try
-        (let [machine (freeze! rt id bundle about {:parent (when (.exists before) before) :running? true})]
-          (when (:incremental? rt) (link-parent! bundle (machine-dir rt machine)))
-          machine)
-        (finally (delete-tree! before))))))
+      (with-room rt id (:account about) (when (.exists parent) parent)
+        (fn [incremental?]
+          ;; if this fails, it is unknown what the sandbox continues from, and the next machine is saved in full
+          (when (.exists parent) (.renameTo parent before))
+          (try
+            (let [machine (freeze! rt id bundle about {:parent (when (.exists before) before) :running? true :incremental? incremental?})]
+              (when (:incremental? rt) (link-parent! bundle (machine-dir rt machine)))
+              machine)
+            (finally (delete-tree! before))))))))
