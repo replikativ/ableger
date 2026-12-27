@@ -110,6 +110,17 @@ message. What nobody can reach any more is given back.
 (infer/smc-infer (ableger.foerster/model q) 100)
 ```
 
+A program can also be one part of a larger model, between parts in Clojure. It runs for as long as it is
+awaited, and `:answers` hand it values from the model:
+
+```clojure
+(task (let [theta (sample (dist/normal 0.0 1.0) :id :theta)
+            x     (with-path [:box 1]                        ; its choices are [:box 1 …]
+                    (await ((ableger.foerster/model q {:answers {"where" (fn [] theta)}}))))]
+        (observe (dist/normal (+ theta x) 0.5) 2.0 :id :y)
+        x))
+```
+
 Tests compare SMC, resample-move, SMCP3, Metropolis-Hastings and core sets (SCMC) with exact answers.
 Particle Gibbs and PGAS have not been tried with machines. There are no gradients through a program, so
 HMC and NUTS cannot move its choices.

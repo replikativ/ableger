@@ -52,4 +52,12 @@ def own():
     return x
 
 
-run({"own": own, "asked": asked, "walk": walk, "depth": depth, "likelihood": likelihood}[sys.argv[1]])
+def box():
+    """A part of a larger model: a step from where that is, and a look at it."""
+    start, y = perform("where")
+    x = sample(normal(start, 1.0), "x")
+    observe(normal(x, 0.5), y, "y")
+    return x
+
+
+run({"box": box, "own": own, "asked": asked, "walk": walk, "depth": depth, "likelihood": likelihood}[sys.argv[1]])

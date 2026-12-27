@@ -5,7 +5,7 @@
             [ableger.effects :as e]
             [ableger.foerster :as mf]
             [ableger.gvisor :as m]
-            [org.replikativ.foerster.core :as infer]
+            [org.replikativ.foerster.core :as infer :refer [sample observe]]
             [org.replikativ.foerster.dist :as dist]
             [org.replikativ.foerster.inference.scmc :as scmc]
             [org.replikativ.foerster.measure :as measure]
@@ -156,3 +156,19 @@
     (is (< (abs (- m (mean r))) 0.35))
     (is (< (abs (- l (measure/log-marginal r))) 1.0))
     (is (thrown? Exception (infer! infer/smc-infer (mf/model (program "asked")) 2 {:seed 1})))))
+
+(deftest a-program-is-a-part-of-a-model
+  (let [box (program "box")
+        go (fn [x y] ((mf/model box {:answers {"where" (fn [] [x y])}})))
+        model #(sp/task (let [theta (sample (dist/normal 0.0 1.0) :id :theta)
+                              x1 (sp/with-path [:box 1] (sp/await (go theta 1.0)))
+                              _ (observe (dist/normal (+ theta x1) 0.5) 2.0 :id :between)
+                              x2 (sp/with-path [:box 2] (sp/await (go x1 1.5)))]
+                          x2))
+        near? (fn [r] (is (< (abs (- 1.4217 (mean r))) 0.2)))
+        r (infer! infer/smc-infer model 100 {:seed 1 :resample-threshold ##Inf})]
+    (near? r)
+    (is (< (abs (- -3.9040 (measure/log-marginal r))) 0.6))
+    (println "sites" (keys (measure/get-trace (first (measure/get-contexts r)))))
+    (testing "Metropolis-Hastings goes back into a program, and what follows runs again"
+      (near? (infer! infer/infer model {:method :mh :iterations 400 :burn 100 :chains 2 :seed 5})))))
