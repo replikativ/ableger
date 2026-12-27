@@ -174,7 +174,7 @@
   (question! host (with-slot host #(gvisor/start-live! rt opts)) nil opts))
 
 (defn- take!
-  "A sandbox that stands at the continuation: [sandbox copy?]."
+  "A sandbox that stands at the continuation."
   [{:keys [rt] :as host} state once?]
   (let [[live machine]
         (locking state
@@ -184,21 +184,21 @@
             (when live (waits-no-more! host state) (swap! state dissoc :live))
             [live machine]))]
     (if live
-      [live (not once?)]
+      live
       (do (count! host :copies)
-          [(with-slot host #(gvisor/continue-live! rt machine)) true]))))
+          (with-slot host #(gvisor/continue-live! rt machine))))))
 
 (defn resume
   "Answer the question that `k` waits with: the next one, or {:op \"return\" :args [value]}.
-   `:once?` promises that `k` is not resumed again. `:seed`, an integer, gives a copy random
-   numbers of its own. `:ms` and `:limit` bound the time and the size of the next question."
+   `:once?` promises that `k` is not resumed again. `:seed`, an integer or a string, is what the random
+   numbers of the program depend on from here; copies need different ones. `:ms` and `:limit` bound the time and the size of the next question."
   ([k value] (resume k value nil))
   ([^Continuation k value {:keys [once? seed] :as opts}]
    (let [host (.-host k)
-         [live copy?] (take! host (.-state k) once?)]
+         live (take! host (.-state k) once?)]
      ;; until here its machine must not be collected
      (Reference/reachabilityFence k)
-     (question! host live (cond-> {:value value} (and seed copy?) (assoc :seed seed)) opts))))
+     (question! host live (cond-> {:value value} seed (assoc :seed seed)) opts))))
 
 (defn run-async
   "`(f)` on a thread of the host of `k`. Calls `(complete! result)` or `(complete! error true)`."

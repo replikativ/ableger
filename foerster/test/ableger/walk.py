@@ -40,4 +40,16 @@ def asked():
     return x
 
 
-run({"asked": asked, "walk": walk, "depth": depth, "likelihood": likelihood}[sys.argv[1]])
+def own():
+    """Draws the steps itself, half of each from Python and half from the kernel."""
+    import os, random, statistics
+    factor(0.0)                     # up to the first question all particles are one
+    x = 0.0
+    for y in DATA:
+        u = (int.from_bytes(os.urandom(7), "big") + 0.5) / 2 ** 56
+        x += (random.gauss(0, 1) + statistics.NormalDist().inv_cdf(u)) / 2 ** 0.5
+        factor(-2 * (y - x) ** 2 - 0.2257913526447274)
+    return x
+
+
+run({"own": own, "asked": asked, "walk": walk, "depth": depth, "likelihood": likelihood}[sys.argv[1]])

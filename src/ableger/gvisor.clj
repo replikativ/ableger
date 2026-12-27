@@ -400,17 +400,24 @@
     (try (f id bundle)
          (finally (remove-sandbox! rt id) (delete-tree! bundle)))))
 
+(defn- with-random-seed [rt {:keys [random-seed]}]
+  (cond-> rt random-seed (update :flags #(conj (vec %) (str "--random-seed=" random-seed)))))
+
 (defn boot!
   "Start `:command` from the files of `:rootfs` and freeze it once `:ready`, a command,
    succeeds. `:mounts` are read-only {host guest}; they must stay as they are for as long as
    the machine or one made from it is used. `:reseed` is the command that gives the programs
    in it a new seed; it gets SEED in its environment. `:account` pays with memory for the
-   sandboxes of this machine and of all that are made from it."
+   sandboxes of this machine and of all that are made from it.
+
+   With `:random-seed`, a string, all random numbers that programs get from the kernel follow from it, for
+   experiments that can be repeated: keys and tokens are no secrets then. It needs our gVisor. Copies draw the
+   same numbers until something is written to their /dev/urandom."
   [rt {:keys [ready reseed ms account] :or {ms 120000} :as opts}]
   (with-sandbox rt
     (fn [id bundle]
       (spit (io/file bundle "config.json") (json/write-str (for-account rt account (bundle-spec opts))))
-      (begin! rt "start the machine" id account ["run" "-detach" "-bundle" bundle id])
+      (begin! (with-random-seed rt opts) "start the machine" id account ["run" "-detach" "-bundle" bundle id])
       (let [until (+ (System/currentTimeMillis) ms)]
         (while (and ready (not (zero? (:exit (exec rt id {:command ready :ms 10000})))))
           (when (killed? rt id) (throw (full rt account false)))
@@ -658,7 +665,7 @@
 (defn start-live!
   "Start `:command`, see `boot!`, and keep the sandbox running. We hold its stdin and stdout."
   [rt {:keys [account] :as opts}]
-  (live! rt "start the machine" (json/write-str (for-account rt account (bundle-spec opts))) (select-keys opts [:reseed :account]) nil ["run"]))
+  (live! (with-random-seed rt opts) "start the machine" (json/write-str (for-account rt account (bundle-spec opts))) (select-keys opts [:reseed :account]) nil ["run"]))
 
 (defn continue-live!
   "A running copy of the frozen `machine`."

@@ -21,8 +21,11 @@ def perform(op, *args):
         while not (line := _in.readline()):
             time.sleep(0.02)
     answer = json.loads(line)
-    if "seed" in answer:            # this is a copy: draw other numbers than its siblings
+    if "seed" in answer:            # there may be copies: draw other numbers than they do
         random.seed(answer["seed"])
+        # also what programs get from the kernel, where that has a seed too (`:random-seed`)
+        with open("/dev/urandom", "w") as f:
+            f.write(str(answer["seed"]))
     return answer["value"]
 
 

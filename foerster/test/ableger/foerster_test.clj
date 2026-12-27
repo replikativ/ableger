@@ -23,9 +23,10 @@
       (try (binding [*host* host] (f)) (finally (e/close-host! host) (m/close-runtime! rt))))))
 
 (def here (System/getProperty "user.dir"))
+(def ^:dynamic *options* nil)
 (defn program [& arguments]
-  (e/start *host* {:rootfs "/" :command (into ["python3" "/test/walk.py"] arguments) :env {"PYTHONDONTWRITEBYTECODE" 1}
-                   :mounts {(str here "/resources/ableger/guest") "/guest" (str here "/foerster/test/ableger") "/test"}}))
+  (e/start *host* (merge *options* {:rootfs "/" :command (into ["python3" "/test/walk.py"] arguments) :env {"PYTHONDONTWRITEBYTECODE" 1}
+                   :mounts {(str here "/resources/ableger/guest") "/guest" (str here "/foerster/test/ableger") "/test"}})))
 
 (defn infer! [method model & args]
   (let [w (sp/world)]
@@ -132,6 +133,20 @@
       (is (<= (count (:coreset fit)) 6))
       (is (zero? (:freezes (e/counts *host*))))
       (is (< (abs (- m (/ (reduce + xs) (count xs)))) 0.15)))))
+
+(deftest programs-that-draw-by-themselves
+  (let [[m _ l] (exact-walk [0.8 1.9 2.7 4.1])
+        go (fn [n seed] (infer! infer/smc-infer (mf/model (program "own")) n {:seed seed :resample-threshold ##Inf}))
+        values #(mapv measure/get-value (measure/get-contexts %)) r (go 100 1)]
+    (testing "every copy draws its own numbers"
+      (is (< 20 (count (distinct (values r)))) "after the last resampling")
+      (is (< (abs (- m (mean r))) 0.35))
+      (is (< (abs (- l (measure/log-marginal r))) 1.0)))
+    (when (System/getenv "INCREMENTAL")
+      (testing "and with a seed for the kernel, the same ones again"
+        (binding [*options* {:random-seed "1"}]
+          (is (= (values (go 12 1)) (values (go 12 1))))
+          (is (not= (values (go 12 1)) (values (go 12 2)))))))))
 
 (deftest others-answer-other-questions
   (let [[m _ l] (exact-walk [0.8 1.9 2.7 4.1]) random (java.util.Random. 1) asked (atom 0)

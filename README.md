@@ -122,6 +122,11 @@ with one seed all three give the same numbers. SMC with 50 particles asks 2,500 
 seconds there, and 50 copies of a program with 200 MB hold 1.3 GB. Give the host at least as many
 sandboxes (`:max-live`) as there are particles: with half as many it took ten times as long.
 
+What a program draws by itself, with Python's `random` or from the kernel, follows from the seed of its
+particle. With `:random-seed "x"` in the options of `start`, which needs our gVisor, the kernel's random
+numbers can be repeated too, so one seed gives the same run again in any language, as far as the
+program does not depend on the time or on the order of its threads. Keys and tokens are no secrets then.
+
 Whatever a program draws without `sample` belongs to its own law, as in any proposal without
 a density. That is right for `sample`/`observe` programs, but a core set raises likelihoods
 to powers: there a program must return the same score each time.
@@ -169,7 +174,7 @@ Some distributions allow the former only to programs with an AppArmor profile.
 - A program asks one question at a time, also when it has threads. There is a guest library
   for Python only.
 - Random numbers a program draws by itself are not part of the inference. `:seed` gives a
-  copy numbers of its own (Python's `random` only).
+  copy numbers of its own (Python's `random`, and with `:random-seed` those of the kernel).
 - What a program prints is dropped.
 - No network but the sockets of an account. Connections end in every copy of a machine, and what a
   program did outside is not undone. What programs write counts as their memory.

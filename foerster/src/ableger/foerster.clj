@@ -9,6 +9,7 @@
             [org.replikativ.foerster.core :refer [sample observe]]
             [org.replikativ.foerster.effects :refer [factor]]
             [org.replikativ.foerster.dist :as dist]
+            [org.replikativ.spindel.savepoint :as savepoint]
             [org.replikativ.spindel.core :as sp :refer [task defeffect]])
   (:import [java.lang.ref WeakReference]))
 
@@ -29,12 +30,14 @@
     (some? (:savepoint (get entries (peek order))))))
 
 (defeffect answer
-  [[{:keys [k owner]} value opts] _ctx]
+  [[{:keys [k owner]} value n opts] _ctx]
   (let [world (sp/current-world)
+        ;; every particle has a seed, and what the program draws by itself follows from it
+        seed (when-let [seed (savepoint/seed world)] (str (savepoint/derive-seed seed ::machine n)))
         once? (and owner (identical? world (.get ^WeakReference owner)) (not (kept? world)))
         owner (WeakReference. world)]
     [:external (fn [complete!]
-                 (effects/resume-async k value (assoc opts :once? once?)
+                 (effects/resume-async k value (cond-> (assoc opts :once? once?) seed (assoc :seed seed))
                                        (fn ([q] (complete! (assoc q :owner owner))) ([e _] (complete! e true))))
                  nil)]))
 
@@ -56,15 +59,15 @@
         (case op
           "sample" (let [[l id] args
                          v (sample (law l) :id (or id n))]
-                     (recur (answer q v opts) (inc n)))
+                     (recur (answer q v n opts) (inc n)))
           "observe" (let [[l value id] args]
                       (observe (law l) value :id (or id n))
-                      (recur (answer q nil opts) (inc n)))
+                      (recur (answer q nil n opts) (inc n)))
           "factor" (do (factor (double (first args)) :barrier true)
-                       (recur (answer q nil opts) (inc n)))
+                       (recur (answer q nil n opts) (inc n)))
           "return" (first args)
           (if-let [f (get answers op)]
             ;; a site of its own: without one, particles that made no choice yet would share an answer
             (let [_ (sample (dist/uniform 0.0 1.0) :id [:asked n]) v (outside q f args)]
-              (recur (answer q v opts) (inc n)))
+              (recur (answer q v n opts) (inc n)))
             (throw (ex-info (str "No model answers " op) {:type ::unknown-effect :op op})))))))))
