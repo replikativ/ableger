@@ -11,6 +11,7 @@
             [dvergr.runtime.ctx :as rctx]
             [dvergr.substrate.paths :as paths]
             [ableger.dvergr :as ableger]
+            [ableger.shell :as shell]
             [dvergr.intake.network :as network]
             [org.replikativ.spindel.core :as spindel])
   (:import [java.io ByteArrayOutputStream]
@@ -107,7 +108,7 @@
                                                  ["sh" "-c" command])]
                [exit (str/trim (str out)) (str/trim (str err))]))
         root #(let [d (str (directory))] (spit (io/file d "a.txt") "a") d)
-        counter "nohup python3 -c \"import time\nn=0\nwhile 1:\n n+=1; open('/tmp/n','w').write(str(n)); time.sleep(0.05)\" >/dev/null 2>&1 & sleep 1"
+        counter "nohup python3 -c \"import os,time\nn=0\nwhile 1:\n n+=1; open('/tmp/m','w').write(str(n)); os.replace('/tmp/m','/tmp/n'); time.sleep(0.05)\" >/dev/null 2>&1 & sleep 1"
         serve (fn [store f]
                 (let [k (open! store) room (d/make-room {:id (keyword (str "r" (random-uuid))) :ctx (rctx/world) :store (store/make)})]
                   (try (spindel/with-world (:ctx room) (registry/register! room))
@@ -160,6 +161,19 @@
       (is (zero? (first (sh "machine" "rm" "/tmp/big"))))
       (Thread/sleep 1500)
       (is (= [0 "x\n" ""] (sh "sh" "-c" "echo x")) "room again")
+      (finally (d/close-room! room) (close!)))))
+
+(deftest the-programs-can-be-those-of-another-root
+  (let [base (assoc-in (shell/base! (directory) (directory)) [:mounts (str (doto (directory) (.setReadable true false) (.setExecutable true false) (-> (io/file "name") (spit "mine"))))] "/home/own")
+        {:keys [settings close!]} (ableger/open! {:runsc (System/getenv "RUNSC") :store (str (directory)) :cgroup (System/getenv "CGROUP")
+                                                  :base (update base :mounts #(into {} (remove (comp #{"/guest"} val)) %))})
+        room (d/make-room {:id :base :ctx (rctx/world) :store (store/make)}) root (str (directory))]
+    (try
+      (spindel/with-world (:ctx room) (registry/register! room))
+      (doseq [[how binds] {:run [[root "/home/agent"]] :once [[root root]]}
+              :let [out (ByteArrayOutputStream.) err (ByteArrayOutputStream.)]]
+        (is (= [0 "mine" ""] [((how (settings (:ctx room))) {:binds binds :dir (second (first binds)) :env {"PATH" "/usr/local/bin:/usr/bin:/bin"} :out out :err err} ["cat" "/home/own/name"])
+                              (str out) (str err)]) how))
       (finally (d/close-room! room) (close!)))))
 
 (deftest the-last-of-the-disk-is-not-for-programs

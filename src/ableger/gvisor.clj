@@ -8,7 +8,7 @@
    repeated from the same machine.
 
    Machines have no network. What a command sends to the outside is its output, and what it says to
-   the Unix sockets of its account, where a runtime has `:sockets?`.
+   the Unix sockets that it was given, where a runtime has `:sockets?`.
 
    With a `:cgroup`, sandboxes belong to accounts. The sandboxes of an account share its
    memory limit. When they reach it, the one that holds most is ended as a whole, and what
@@ -230,7 +230,7 @@
    it allows accounts, see `limit!`. `:account-memory` is the limit of an account that got none,
    in bytes; without it there is none. `:account-cpus` is how many processors the sandboxes of an account
    may use together, which needs the cpu controller. `:account-disk` is what the machines of an account may take
-   on disk, see `disk`. `:disk-reserve` is how many bytes stay free on the disk of the store, whoever asks. With `:sockets?`, machines find the sockets of their account, see `socket-dir`. What an earlier process left unfinished is removed.
+   on disk, see `disk`. `:disk-reserve` is how many bytes stay free on the disk of the store, whoever asks. With `:sockets?`, machines find sockets of the host, see `socket-dir`. What an earlier process left unfinished is removed.
    One runtime per store at a time."
   [{:keys [store cgroup] :as opts}]
   (let [store (io/file store) machines (io/file store "machines") saved (io/file store "saved") work (io/file store "work") state (io/file store "state")
@@ -271,27 +271,30 @@
                  (concat (map #(bind ["ro"] %) mounts) (map #(bind ["rw"] %) writes)))
    :linux {:namespaces (mapv #(hash-map :type %) ["pid" "network" "ipc" "uts" "mount"])}})
 
-(def sockets-at "Where machines find the sockets of their account." "/network")
+(def sockets-at "Where machines find their sockets." "/network")
 
 (defn socket-dir
-  "The directory with the Unix sockets that machines of `account` see at `sockets-at` and can connect to. Whoever
-   listens there decides what they reach. It belongs to the account, not to the machine: a machine that
-   goes on for another account finds the sockets of that one. A connection ends in every copy
+  "The directory with the Unix sockets that machines see at `sockets-at` and can connect to. Whoever listens
+   there decides what they reach. `name` is an account, or what `boot!`, `step` or `start-live!` got as `:network`,
+   for sockets that not all machines of the account shall see. It does not belong to the machine: one that goes on
+   for another account or with another `:network` finds the sockets of that. A connection ends in every copy
    of a machine, and the sandbox that was frozen while it ran on keeps its own."
-  ^File [{:keys [sockets]} account]
+  ^File [{:keys [sockets]} name]
   (when-not sockets (throw (ex-info "This runtime has no :sockets?" {:type ::no-sockets})))
   ;; the path of a socket has 107 bytes at most
-  (let [name (subs (.formatHex (HexFormat/of) (.digest (MessageDigest/getInstance "SHA-256") (.getBytes (str account) "UTF-8"))) 0 16)]
+  (let [name (subs (.formatHex (HexFormat/of) (.digest (MessageDigest/getInstance "SHA-256") (.getBytes (str name) "UTF-8"))) 0 16)]
     (doto (io/file sockets name) .mkdirs (.setReadable true false) (.setExecutable true false))))
 
 (defn- for-account
-  "`spec` for a sandbox of `account`: programs in it see the limit as the size of the machine, and its sockets."
-  [{:keys [sockets] :as rt} account spec]
-  (let [limit (when account (value (open-group! rt account) "memory.max"))]
+  "`spec` for a sandbox of `account`: programs in it see the limit as the size of the machine, and the sockets of
+   `network`, or of the account."
+  [{:keys [sockets] :as rt} account network spec]
+  (when (and network (not sockets)) (throw (ex-info "This runtime has no :sockets?" {:type ::no-sockets})))
+  (let [limit (when account (value (open-group! rt account) "memory.max")) network (or network account)]
     (cond-> spec
       limit (assoc-in [:linux :resources :memory :limit] limit)
-      (and sockets account) (update :mounts #(conj (filterv (comp not #{sockets-at} :destination) %)
-                                                   (bind ["ro"] [(socket-dir rt account) sockets-at]))))))
+      (and sockets network) (update :mounts #(conj (filterv (comp not #{sockets-at} :destination) %)
+                                                   (bind ["ro"] [(socket-dir rt network) sockets-at]))))))
 
 (defn- machine-dir ^File [rt {:keys [id]}] (io/file (:machines rt) id))
 
@@ -432,8 +435,8 @@
 
 (defn- config-of
   "The configuration of a copy of the machine in `dir`. The limit of its account may have changed."
-  [rt dir account]
-  (json/write-str (for-account rt account (json/read-str (slurp (io/file dir "config.json")) :key-fn keyword))))
+  [rt dir account network]
+  (json/write-str (for-account rt account network (json/read-str (slurp (io/file dir "config.json")) :key-fn keyword))))
 
 (defn- with-sandbox [rt f]
   (let [id (str "s" (random-uuid)) bundle (io/file (:work rt) id)]
@@ -449,16 +452,24 @@
    succeeds. `:mounts` are read-only {host guest}; they must stay as they are for as long as
    the machine or one made from it is used. `:reseed` is the command that gives the programs
    in it a new seed; it gets SEED in its environment. `:account` pays with memory for the
-   sandboxes of this machine and of all that are made from it.
+   sandboxes of this machine and of all that are made from it. `:network` names the sockets that it sees until it
+   is frozen, see `socket-dir`; without it they are those of the account.
+
+   `:setup` are commands that you trust, {:command :capabilities}: they run once as root with these
+   rights, for example to mount something, before `:ready` is asked. No other program in the machine gets rights.
 
    With `:random-seed`, a string, all random numbers that programs get from the kernel follow from it, for
    experiments that can be repeated: keys and tokens are no secrets then. It needs our gVisor. Copies draw the
    same numbers until something is written to their /dev/urandom."
-  [rt {:keys [ready reseed ms account] :or {ms 120000} :as opts}]
+  [rt {:keys [ready reseed ms account network setup] :or {ms 120000} :as opts}]
   (with-sandbox rt
     (fn [id bundle]
-      (spit (io/file bundle "config.json") (json/write-str (for-account rt account (bundle-spec opts))))
+      (spit (io/file bundle "config.json") (json/write-str (for-account rt account network (bundle-spec opts))))
       (begin! (with-random-seed rt opts) "start the machine" id account ["run" "-detach" "-bundle" bundle id])
+      (doseq [{:keys [command capabilities]} setup]
+        (let [r (run-process (apply runsc rt "exec" "-user" "0:0" (concat (mapcat #(vector "-cap" %) capabilities) [id] command)) {:ms ms})]
+          (when (killed? rt id) (throw (full rt account false)))
+          (check-run "set up the machine" r)))
       (let [until (+ (System/currentTimeMillis) ms)]
         (while (and ready (not (zero? (:exit (exec rt id {:command ready :ms 10000})))))
           (when (killed? rt id) (throw (full rt account false)))
@@ -485,7 +496,7 @@
   [rt {:keys [account ms in limit most writes] :or {limit 1000000} :as opts}]
   (with-sandbox rt
     (fn [id bundle]
-      (spit (io/file bundle "config.json") (json/write-str (for-account (dissoc rt :sockets) account (bundle-spec opts))))
+      (spit (io/file bundle "config.json") (json/write-str (for-account (dissoc rt :sockets) account nil (bundle-spec opts))))
       ;; nothing is frozen and nobody else writes there, so it can use the files of this host directly
       (let [fast (update rt :flags #(into (vec %) ["--directfs=true" "--file-access-mounts=exclusive"]))
             r (run-process (join-group rt id account (apply runsc fast ["run" "-bundle" bundle id])) {:ms (or ms 60000) :in in :limit limit
@@ -517,8 +528,9 @@
    as it is in any case.
 
    `:seed` is required, because copies of one machine otherwise all draw the same random
-   numbers: an integer, or `:same` to continue them."
-  [rt machine {:keys [seed keep?] :or {keep? true} :as opts}]
+   numbers: an integer, or `:same` to continue them. `:network` names the sockets that the copy sees, see
+   `socket-dir`; it holds for this step only."
+  [rt machine {:keys [seed keep? network] :or {keep? true} :as opts}]
   (when-not (or (= :same seed) (integer? seed))
     (throw (ex-info "A step needs a :seed, an integer or :same" {:type ::seed})))
   (let [{:keys [reseed account]} (check! rt machine) dir (machine-dir rt machine)]
@@ -526,7 +538,7 @@
       (throw (ex-info "This machine has no way to take a new seed" {:type ::seed})))
     (with-sandbox rt
       (fn [id bundle]
-        (spit (io/file bundle "config.json") (config-of rt dir account))
+        (spit (io/file bundle "config.json") (config-of rt dir account network))
         (begin! rt "continue the machine" id account
                 (concat ["restore" "-detach"] (when (:incremental? rt) ["-on-demand"])
                         ["-bundle" bundle "-image-path" (io/file dir "image") id]))
@@ -705,14 +717,14 @@
 
 (defn start-live!
   "Start `:command`, see `boot!`, and keep the sandbox running. We hold its stdin and stdout."
-  [rt {:keys [account] :as opts}]
-  (live! (with-random-seed rt opts) "start the machine" (json/write-str (for-account rt account (bundle-spec opts))) (select-keys opts [:reseed :account]) nil ["run"]))
+  [rt {:keys [account network] :as opts}]
+  (live! (with-random-seed rt opts) "start the machine" (json/write-str (for-account rt account network (bundle-spec opts))) (select-keys opts [:reseed :account]) nil ["run"]))
 
 (defn continue-live!
   "A running copy of the frozen `machine`."
   [rt machine]
   (let [{:keys [reseed account]} (check! rt machine) dir (machine-dir rt machine)]
-    (live! rt "continue the machine" (config-of rt dir account) {:reseed reseed :account account :parent (:id machine)}
+    (live! rt "continue the machine" (config-of rt dir account nil) {:reseed reseed :account account :parent (:id machine)}
            (when (:incremental? rt) dir)
            (concat ["restore" "-image-path" (io/file dir "image")] (when (:incremental? rt) ["-on-demand"])))))
 
