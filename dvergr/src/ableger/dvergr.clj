@@ -308,7 +308,8 @@
   "Let a server keep the programs of its rooms. `:runsc`, `:store` and `:cgroup` are needed, and all
    options are those of `gvisor/open-runtime`. A room gets 1 GB of memory, 10 GB on disk and two
    processors by itself, and 2 GB of the disk stay free. `:archive`, the configuration of a konserve store, gets a copy of what is
-   saved (`ableger.archive`). Answers with
+   saved (`ableger.archive`). Programs are those of this computer, or those of `:base`, options of `gvisor/boot!`
+   such as a `:rootfs` with Python and programs of its own. Answers with
 
      :settings   for a world, the `:run` and `:once` of its jail settings. With `:network`, a function that
                  answers a policy of `dvergr.intake.network`, its programs reach what that allows now
@@ -321,7 +322,7 @@
      :memory     bytes that a room without a limit of its own may hold
      :disk       and bytes on disk
      :close!     end all, without arguments. What is saved stays"
-  [{:keys [store cgroup runsc archive] :as opts}]
+  [{:keys [store cgroup runsc archive base] :as opts}]
   (when-not (and store cgroup runsc)
     (throw (ex-info "Programs of rooms need :runsc, :store and :cgroup" {:type ::options})))
   (let [rt (gvisor/open-runtime (-> (merge {:sockets? true :account-memory (* 1024 1048576) :account-disk (* 10 1024 1048576) :disk-reserve (* 2 1024 1048576) :account-cpus 2} opts)
@@ -329,7 +330,8 @@
         ;; nobody can name the machines of an earlier process
         _ (run! #(gvisor/discard! rt %) (gvisor/machines rt))
         host (effects/open-host rt) gates (atom {})
-        base (shell/base! (io/file store "root") (guest! (io/file store "guest")))
+        guest (guest! (io/file store "guest"))
+        base (if base (assoc-in base [:mounts guest] "/guest") (shell/base! (io/file store "root") guest))
         archive (when archive (open-archive rt archive))
         saver (saver host archive)]
     (provide-capacity! host #(close-gate! gates %))

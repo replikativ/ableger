@@ -220,7 +220,8 @@ capacity of the room, `:programs`, with the warnings and limits that Dvergr has 
 Dvergr installed for their project, and cannot list those of others. What the frozen machines of a room
 take on disk is another capacity, `:program-files`: at its limit no new program starts. `open!` is all of
 this for a server, and its `:save!` and `:load!` let the programs of a room outlive it, with
-`:archive` also its disk.
+`:archive` also its disk. The programs are those of the computer, or with `:base {:rootfs …}` those of another root,
+which needs Python and an empty directory `/guest`.
 
 ## gVisor
 
