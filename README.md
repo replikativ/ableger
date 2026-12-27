@@ -143,7 +143,7 @@ seconds there, and 50 copies of a program with 200 MB hold 1.3 GB. Give the host
 sandboxes (`:max-live`) as there are particles: with half as many it took ten times as long.
 
 What a program draws by itself, with Python's `random` or from the kernel, follows from the seed of its
-particle. With `:random-seed "x"` in the options of `start`, which needs our gVisor, the kernel's random
+particle. With `:random-seed "x"` in the options of `start`, which needs simVisor, the kernel's random
 numbers can be repeated too, so one seed gives the same run again in any language, as far as the
 program does not depend on the time or on the order of its threads. Keys and tokens are no secrets then.
 
@@ -180,9 +180,9 @@ this for a server, and its `:save!` and `:load!` let the programs of a room outl
 ## gVisor
 
 Released versions work, and save and load all memory of a machine each time. `:incremental? true` saves
-only what changed and lets copies share memory. It needs simVisor, our [experimental fork of
-gVisor](https://github.com/replikativ/gvisor/blob/layers/LAYERS.md), at
-[release-20261224.0-layers.1](https://github.com/replikativ/gvisor/releases/tag/release-20261224.0-layers.1),
+only what changed and lets copies share memory. It needs [simVisor](https://github.com/replikativ/simvisor),
+our experimental fork of gVisor, at
+[release-20261226.0-simvisor.1](https://github.com/replikativ/simvisor/releases/tag/release-20261226.0-simvisor.1),
 which has a build for x86-64. Copies of one machine can then learn from access times which of its memory
 the others use, so don't share machines between users that must not learn anything about each other.
 
