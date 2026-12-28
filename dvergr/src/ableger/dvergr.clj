@@ -243,6 +243,10 @@
     ;; saved machines go on only with the files that they had, so these are written once
     (doseq [[name text] programs :let [f (io/file place name)] :when (not (.exists f))]
       (spit (doto f io/make-parents) text))
+    ;; programs run as another user than this server, which may keep its files to itself
+    (doseq [^File f (into [(io/file directory) place] (map #(io/file place %)) (keys programs))]
+      (.setReadable f true false)
+      (when (.isDirectory f) (.setExecutable f true false)))
     (str place)))
 
 ;; Saving. One thread saves; of a name that is saved again before its turn only the last counts.

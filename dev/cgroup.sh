@@ -8,4 +8,6 @@ mkdir -p $C/main $C/machines
 for p in $(cat $C/cgroup.procs); do echo "$p" > $C/main/cgroup.procs || true; done 2>/dev/null
 echo +memory +cpu > $C/cgroup.subtree_control
 export CGROUP=$C/machines
+# like a server that keeps its files to itself
+umask 077
 exec "$@"
