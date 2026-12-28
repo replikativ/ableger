@@ -51,14 +51,14 @@
         (let [store (io/file (str (paths/path "packages"))) mine (io/file store "python-1/greet")]
           (.mkdirs mine) (.mkdirs (io/file store "python-2"))
           (spit (io/file mine "__init__.py") "def hello(): return 'hello'")
-          (readable! store)
+          (readable! (io/file store "python-1"))
           (is (= [0 "hello" ""] (sh (:ctx room) "PYTHONPATH=/packages/python python3 -c 'import greet; print(greet.hello())'" {"/packages/python" (str (io/file store "python-1"))})))
           (is (= [1 "" ""] (sh (:ctx room) "touch /packages/python/greet/x 2>/dev/null")))
           (is (not= 0 (first (sh (:ctx room) "ls /installed"))))
           (testing "and none that it does not ask for any more"
             (let [node (io/file store "node-1/node_modules") at {"/home/agent/node_modules" (str node)}]
               (.mkdirs (io/file node "left-pad"))
-              (readable! store)
+              (readable! (io/file store "node-1"))
               (is (= [0 "left-pad" ""] (sh (:ctx room) "ls node_modules" at)))
               (is (= [0 "left-pad" ""] (sh (:ctx room) "mkdir -p /home/agent/b; ls node_modules" (assoc at "/home/agent/b/node_modules" (str node)))))
               (is (= [0 "" ""] (sh (:ctx room) "test ! -e node_modules" nil)) "gone")
