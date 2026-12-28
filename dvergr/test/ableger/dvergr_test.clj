@@ -14,12 +14,19 @@
             [ableger.shell :as shell]
             [dvergr.intake.network :as network]
             [org.replikativ.spindel.core :as spindel])
-  (:import [java.io ByteArrayOutputStream]
+  (:import [java.io ByteArrayOutputStream File]
            [java.nio.file Files]
            [java.nio.file.attribute FileAttribute]))
 
 (def mb 1048576)
 (defn- directory [] (.toFile (Files/createTempDirectory "room" (into-array FileAttribute []))))
+
+(defn- readable!
+  "`directory` with all in it, for the user of a machine too. These tests run with umask 077."
+  [directory]
+  (doseq [^File f (file-seq (io/file directory)) :when (not (Files/isSymbolicLink (.toPath f)))]
+    (.setReadable f true false)
+    (when (.isDirectory f) (.setExecutable f true false))))
 
 (deftest the-programs-of-a-room-share-its-limit
   (let [{:keys [settings close! end! session continue!]}
@@ -44,12 +51,14 @@
         (let [store (io/file (str (paths/path "packages"))) mine (io/file store "python-1/greet")]
           (.mkdirs mine) (.mkdirs (io/file store "python-2"))
           (spit (io/file mine "__init__.py") "def hello(): return 'hello'")
+          (readable! store)
           (is (= [0 "hello" ""] (sh (:ctx room) "PYTHONPATH=/packages/python python3 -c 'import greet; print(greet.hello())'" {"/packages/python" (str (io/file store "python-1"))})))
           (is (= [1 "" ""] (sh (:ctx room) "touch /packages/python/greet/x 2>/dev/null")))
           (is (not= 0 (first (sh (:ctx room) "ls /installed"))))
           (testing "and none that it does not ask for any more"
             (let [node (io/file store "node-1/node_modules") at {"/home/agent/node_modules" (str node)}]
               (.mkdirs (io/file node "left-pad"))
+              (readable! store)
               (is (= [0 "left-pad" ""] (sh (:ctx room) "ls node_modules" at)))
               (is (= [0 "left-pad" ""] (sh (:ctx room) "mkdir -p /home/agent/b; ls node_modules" (assoc at "/home/agent/b/node_modules" (str node)))))
               (is (= [0 "" ""] (sh (:ctx room) "test ! -e node_modules" nil)) "gone")
@@ -164,7 +173,7 @@
       (finally (d/close-room! room) (close!)))))
 
 (deftest the-programs-can-be-those-of-another-root
-  (let [base (assoc-in (shell/base! (directory) (directory)) [:mounts (str (doto (directory) (.setReadable true false) (.setExecutable true false) (-> (io/file "name") (spit "mine"))))] "/home/own")
+  (let [base (assoc-in (shell/base! (directory) (directory)) [:mounts (str (doto (directory) (-> (io/file "name") (spit "mine")) readable!))] "/home/own")
         {:keys [settings close!]} (ableger/open! {:runsc (System/getenv "RUNSC") :store (str (directory)) :cgroup (System/getenv "CGROUP")
                                                   :base (update base :mounts #(into {} (remove (comp #{"/guest"} val)) %))})
         room (d/make-room {:id :base :ctx (rctx/world) :store (store/make)}) root (str (directory))]
