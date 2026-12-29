@@ -141,7 +141,7 @@
 (defn- gate!
   "The gate of `account`, opened when its `policy` first allows anything, for `shell/run`, or nil while it
    allows nothing."
-  [{:keys [rt]} gates account policy]
+  [{:keys [rt]} gates traffic account policy]
   ;; the newest function answers, also one that allows less, and for connections that were made before
   (when-let [known (get @gates account)] (reset! (:policy known) policy))
   (when (seq (policy))
@@ -149,7 +149,8 @@
       (locking gates
         (when-not (get @gates account)
           (let [current (atom policy)]
-            (swap! gates assoc account {:policy current :close! (network/open! {:socket socket :policy #((deref current))})}))))
+            (swap! gates assoc account {:policy current :close! (network/open! {:socket socket :policy #((deref current))
+                                                                                :passed (fn [direction n] (swap! traffic update-in [account direction] (fnil + 0) n))})}))))
       {:socket (str gvisor/sockets-at "/proxy") :port network/port})))
 
 (defn- close-gate! [gates account]
@@ -324,8 +325,8 @@
      :forget!    give up what was saved as a name
      :end!       end the programs of its room
      :spent      what the programs of each room used since this was opened, by account
-                 (`dvergr.room.capacity/account`), without arguments: `gvisor/spent`, and what they take
-                 on disk now, `:disk`
+                 (`dvergr.room.capacity/account`), without arguments: `gvisor/spent`, what they take
+                 on disk now, `:disk`, and the bytes that they `:sent` to sites and `:received`
      :memory     bytes that a room without a limit of its own may hold
      :disk       and bytes on disk
      :close!     end all, without arguments. What is saved stays"
@@ -336,18 +337,18 @@
                                     (update :flags #(into ["--ignore-cgroups"] %))))
         ;; nobody can name the machines of an earlier process
         _ (run! #(gvisor/discard! rt %) (gvisor/machines rt))
-        host (effects/open-host rt) gates (atom {})
+        host (effects/open-host rt) gates (atom {}) traffic (atom {})
         guest (guest! (io/file store "guest"))
         base (if base (assoc-in base [:mounts guest] "/guest") (shell/base! (io/file store "root") guest))
         archive (when archive (open-archive rt archive))
         saver (saver host archive)]
     (provide-capacity! host #(close-gate! gates %))
     {:settings (fn [world & [{:keys [network]}]]
-                 {:run (runner host base #(gate! host gates (capacity/account world) (or network (constantly nil))) world)
+                 {:run (runner host base #(gate! host gates traffic (capacity/account world) (or network (constantly nil))) world)
                   :once (once! host base world)})
      :session session :continue! (partial continue! host) :end! (partial end! host)
      :save! (partial save! saver) :load! (partial load! {:host host} saver) :forget! #(soon! saver % ::forget)
-     :spent #(merge-with merge (gvisor/spent rt) (update-vals (gvisor/disk-by-account rt) (partial hash-map :disk)))
+     :spent #(merge-with merge (gvisor/spent rt) (update-vals (gvisor/disk-by-account rt) (partial hash-map :disk)) @traffic)
      :memory (:account-memory rt) :disk (:account-disk rt)
      :close! (fn []
                (doto ^ExecutorService (:thread saver) .shutdown (.awaitTermination 120 TimeUnit/SECONDS))
