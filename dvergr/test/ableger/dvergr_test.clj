@@ -207,6 +207,8 @@
         (is (= [0 "red green"] (say how (first rooms) red {"COLOR" "green"})) "a command decides about its own variables"))
       (testing "what runs keeps its files until it ends"
         (is (= "red" (first (str/split (second (say :run (first rooms) blue {})) #" "))))
+        ;; what is frozen does not come back either
+        (shell/frozen (ableger/session (:ctx (first rooms))))
         (end! (:ctx (first rooms)))
         (is (str/ends-with? (second (say :run (first rooms) blue {})) "blue blue")))
       (finally (run! d/close-room! rooms) (close!)))))

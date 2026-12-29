@@ -95,8 +95,14 @@
                  ::gvisor/runtime (if thawed? :lost (throw e))
                  (throw e))))))
 
+(defn- ended
+  "How often somebody ended the programs of the room of `world`. What stood before is not to come back,
+   also where it is frozen."
+  [{:keys [ends]} world]
+  (get (some-> ends deref) (capacity/account world) 0))
+
 (defn- run!*
-  [world open full? gate {:keys [binds installed dir env in out err timeout-ms background?]} argv]
+  [host world open full? gate {:keys [binds installed dir env in out err timeout-ms background?]} argv]
   (let [machine? (= "machine" (first argv))
         argv (cond (not machine?) argv
                    (next argv) (vec (rest argv))
@@ -117,13 +123,17 @@
     (locking lock
       (try
         (let [before (:session (spindel/get-in-world world place))
-              r (if (and before (not machine?) (full?)) ::full
-                    (if (and before (nil? (:k before))) :lost (attempt before argv)))
+              now (ended host world)
+              gone? (and before (not= now (:ended before)))
+              r (cond gone? :lost
+                      (and before (not machine?) (full?)) ::full
+                      (and before (nil? (:k before))) :lost
+                      :else (attempt before argv))
               ;; what ran before may itself no longer fit, when the limit was lowered: then no command would
               thawed? (:thawed? before)
               lost? (and before (or (= :lost r) (and (= :ended r) (#{:ended :lost} (attempt before ["true"])))))
               r (if lost?
-                  (do (tell (if (and thawed? (not= :ended r)) no-longer
+                  (do (tell (if (and thawed? (not gone?) (not= :ended r)) no-longer
                                 "The programs that were still running here were ended: the room was at a limit, or somebody ended its programs or changed what they are."))
                       (spindel/update-in-world! world place dissoc :session)
                       (attempt nil argv))
@@ -136,7 +146,7 @@
             (do (tell "The programs of this room are at their limit on disk. End some with machine kill, or delete files that they wrote outside of the project with machine rm. Proposals and attempts that are open keep copies too.") 122)
             (:ended :lost)
             (do (tell "Ended: the programs of this room may not hold more memory." (when (and before (not lost?)) " What ran before this command goes on.")) 137)
-            (do (spindel/update-in-world! world place assoc :session (assoc (dissoc (:session r) :thawed?) :account (capacity/account world)))
+            (do (spindel/update-in-world! world place assoc :session (assoc (dissoc (:session r) :thawed?) :account (capacity/account world) :ended now))
                 ;; the next command starts from here, and a fork of the room too
                 (effects/freeze-soon! (:k (:session r)))
                 (say! out (:out r)) (say! err (:err r))
@@ -194,7 +204,7 @@
   [{:keys [rt] :as host} base gate world]
   (let [account (when (:cgroup rt) (capacity/account world))]
     (fn [options argv]
-      (run!* world
+      (run!* host world
              #(shell/open host (cond-> (with-packages (dissoc base :env)) account (assoc :account account)))
              #(boolean (and account (gvisor/disk-full? rt account) (do (System/gc) (Thread/sleep 300) (gvisor/disk-full? rt account))))
              gate (update options :env with-settings base) argv))))
@@ -233,13 +243,14 @@
                session
                (let [{:keys [machine data]} (shell/frozen session) copy (gvisor/copy! rt machine account)]
                  (java.lang.ref.Reference/reachabilityFence (:k session))
-                 (assoc (shell/thaw host {:machine copy :data data}) :account account)))]
+                 (assoc (shell/thaw host {:machine copy :data data}) :account account :ended (ended host world))))]
     (spindel/update-in-world! world place (constantly {:lock (Object.) :session mine})))
   nil)
 
 (defn end!
   "End what the programs of the room of `world` left running, in its forks too."
-  [{:keys [rt]} world]
+  [{:keys [rt ends]} world]
+  (swap! ends update (capacity/account world) (fnil inc 0))
   (gvisor/close-account! rt (capacity/account world))
   nil)
 
@@ -299,10 +310,10 @@
   (let [thawed (try
                  (when-let [s (let [here #(gvisor/load! rt name {:account (capacity/account world)})]
                                 (or (here) (when (and archive ((:fetch! archive) name)) (here))))]
-                   (assoc (shell/thaw host s) :thawed? true :account (capacity/account world)))
+                   (assoc (shell/thaw host s) :thawed? true :account (capacity/account world) :ended (ended host world)))
                  (catch Exception e
                    (log/warn ::load "Saved programs cannot go on" {:name name :error (ex-message e)})
-                   {:thawed? true}))]
+                   {:thawed? true :account (capacity/account world) :ended (ended host world)}))]
     (when thawed (continue! host world thawed) true)))
 
 (defn- open-archive
@@ -346,7 +357,7 @@
                                     (update :flags #(into ["--ignore-cgroups"] %))))
         ;; nobody can name the machines of an earlier process
         _ (run! #(gvisor/discard! rt %) (gvisor/machines rt))
-        host (effects/open-host rt) gates (atom {}) traffic (atom {})
+        host (assoc (effects/open-host rt) :ends (atom {})) gates (atom {}) traffic (atom {})
         guest (guest! (io/file store "guest"))
         with-guest #(assoc-in % [:mounts guest] "/guest")
         base (if base (with-guest base) (shell/base! (io/file store "root") guest))
