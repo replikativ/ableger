@@ -323,6 +323,9 @@
      :load!      let a world go on from what was saved, whether there was anything
      :forget!    give up what was saved as a name
      :end!       end the programs of its room
+     :spent      what the programs of each room used since this was opened, by account
+                 (`dvergr.room.capacity/account`), without arguments: `gvisor/spent`, and what they take
+                 on disk now, `:disk`
      :memory     bytes that a room without a limit of its own may hold
      :disk       and bytes on disk
      :close!     end all, without arguments. What is saved stays"
@@ -344,6 +347,7 @@
                   :once (once! host base world)})
      :session session :continue! (partial continue! host) :end! (partial end! host)
      :save! (partial save! saver) :load! (partial load! {:host host} saver) :forget! #(soon! saver % ::forget)
+     :spent #(merge-with merge (gvisor/spent rt) (update-vals (gvisor/disk-by-account rt) (partial hash-map :disk)))
      :memory (:account-memory rt) :disk (:account-disk rt)
      :close! (fn []
                (doto ^ExecutorService (:thread saver) .shutdown (.awaitTermination 120 TimeUnit/SECONDS))

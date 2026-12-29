@@ -29,7 +29,7 @@
     (when (.isDirectory f) (.setExecutable f true false))))
 
 (deftest the-programs-of-a-room-share-its-limit
-  (let [{:keys [settings close! end! session continue!]}
+  (let [{:keys [settings close! end! session continue! spent]}
         (ableger/open! {:runsc (System/getenv "RUNSC") :store (str (directory)) :cgroup (System/getenv "CGROUP")
                         :account-memory (* 300 mb) :account-cpus 2 :incremental? (some? (System/getenv "INCREMENTAL"))})
         room (d/make-room {:id :programs :ctx (rctx/world) :store (store/make)}) root (str (directory)) levels (atom [])
@@ -47,6 +47,9 @@
       (is (= [0 "300" ""] (sh (:ctx room) "python3 -c \"print(int(open('/proc/meminfo').readline().split()[1])>>10)\"")) "programs see the limit")
       (is (= [(* 300 mb) :ok] ((juxt :limit :level) (programs))))
       (is (= "200000 100000" (str/trim (slurp (io/file (System/getenv "CGROUP") (str "a-" (capacity/account (:ctx room))) "cpu.max")))))
+      (testing "what they used is known by room"
+        (let [{:keys [cpu-us byte-seconds disk]} (get (spent) (capacity/account (:ctx room)))]
+          (is (pos? cpu-us)) (is (nat-int? byte-seconds)) (is (nat-int? (or disk 0)))))
       (testing "programs read the packages of their project, and see no others"
         (let [store (io/file (str (paths/path "packages"))) mine (io/file store "python-1/greet")]
           (.mkdirs mine) (.mkdirs (io/file store "python-2"))
