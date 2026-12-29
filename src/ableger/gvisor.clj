@@ -125,15 +125,29 @@
               (swap! ended conj id)
               (spit (io/file sandbox "cgroup.kill") "1"))))))))
 
+(defn- account-of [^File g] (subs (.getName g) 2))
+
+(defn- held-by [^File g]
+  (let [stat (io/file g "memory.stat")
+        spare (or (when (.exists stat) (some-> (re-find #"(?m)^inactive_file (\d+)" (slurp stat)) second parse-long)) 0)]
+    (max 0 (- (or (value g "memory.current") 0) spare))))
+
 (defn- watch-accounts!
-  "Relieve full accounts for as long as the runtime is open."
-  [{:keys [groups ^FileChannel channel] :as rt}]
+  "Relieve full accounts for as long as the runtime is open, and add up what all of them hold."
+  [{:keys [groups spent ^FileChannel channel] :as rt}]
   (doto (Thread. ^Runnable (fn []
-                             (while (.isOpen channel)
-                               (doseq [g (distinct (map #(.getParentFile ^File %) (vals @groups)))]
-                                 ;; groups come and go meanwhile
-                                 (try (relieve! rt g) (catch java.io.IOException _)))
-                               (Thread/sleep 50)))
+                             (loop [last (System/nanoTime)]
+                               (when (.isOpen channel)
+                                 (let [now (System/nanoTime) seconds (/ (- now last) 1e9) add? (<= 0.5 seconds)]
+                                   (doseq [^File g (distinct (map #(.getParentFile ^File %) (vals @groups)))]
+                                     ;; groups come and go meanwhile
+                                     (try (relieve! rt g)
+                                          (when add?
+                                            (let [held (held-by g)]
+                                              (swap! spent update-in [(account-of g) :byte-seconds] (fnil + 0.0) (* held seconds))))
+                                          (catch java.io.IOException _)))
+                                   (Thread/sleep 50)
+                                   (recur (if add? now last))))))
                  "ableger-accounts")
     (.setDaemon true) .start))
 
@@ -155,10 +169,25 @@
   (write-limit! (open-group! rt account) (or memory account-memory))
   nil)
 
-(defn- held-by [^File g]
-  (let [stat (io/file g "memory.stat")
-        spare (or (when (.exists stat) (some-> (re-find #"(?m)^inactive_file (\d+)" (slurp stat)) second parse-long)) 0)]
-    (max 0 (- (or (value g "memory.current") 0) spare))))
+(defn- cpu-of
+  "Microseconds of processor time that the sandboxes under `g` had since it exists, also those that ended."
+  [^File g]
+  (let [f (io/file g "cpu.stat")]
+    (or (when (.exists f) (some-> (re-find #"(?m)^usage_usec (\d+)" (slurp f)) second parse-long)) 0)))
+
+(defn spent
+  "What each account used since the runtime was opened, by name. Both only grow, also when an account is
+   closed and opened again:
+
+     :cpu-us        microseconds of processor time
+     :byte-seconds  memory that its sandboxes held, times how long, measured about twice a second"
+  [{:keys [cgroup] :as rt}]
+  ;; not while an account closes, which moves its time from the kernel's count to ours
+  (locking (:spent rt)
+    (let [open (into {} (for [^File g (.listFiles (io/file cgroup)) :when (str/starts-with? (.getName g) "a-")]
+                          [(account-of g) {:cpu-us (try (cpu-of g) (catch java.io.IOException _ 0))}]))]
+      (update-vals (merge-with (partial merge-with +) open @(:spent rt))
+                   #(-> (merge {:cpu-us 0 :byte-seconds 0} %) (update :byte-seconds long))))))
 
 (defn usage
   "What the sandboxes of `account` hold now, in bytes: {:held :limit}, no `:limit` when there is none.
@@ -178,7 +207,11 @@
   [rt account]
   (let [g (group rt account)]
     (run! remove-group! (filter #(.isDirectory ^File %) (.listFiles g)))
-    (remove-group! g)))
+    (when (.exists g)
+      (locking (:spent rt)
+        (let [cpu (cpu-of g)]
+          (remove-group! g)
+          (swap! (:spent rt) update-in [(str account) :cpu-us] (fnil + 0) cpu))))))
 
 (defn- full
   "The error of a sandbox that its account had no memory for: before it stood, or `running?`."
@@ -240,7 +273,7 @@
     (let [channel (.getChannel (java.io.RandomAccessFile. (io/file store "lock") "rw"))
           lock (try (.tryLock channel) (catch java.nio.channels.OverlappingFileLockException _ nil))]
       (when-not lock (.close channel) (throw (ex-info "Another runtime uses this store" {:type ::in-use :store (str store)})))
-      (let [rt (assoc opts :machines machines :saved saved :work work :state state :sockets sockets :channel channel :groups (atom {}) :ended (atom #{}) :disk-limits (atom {}) :reserved (atom {}))
+      (let [rt (assoc opts :machines machines :saved saved :work work :state state :sockets sockets :channel channel :groups (atom {}) :ended (atom #{}) :spent (atom {}) :disk-limits (atom {}) :reserved (atom {}))
             version (first (str/split-lines (:out (run-process [(:runsc opts) "--version"] {}))))]
         (run! #(remove-sandbox! rt %) (sandboxes rt))
         (run! delete-tree! (concat (.listFiles work) (when sockets (.listFiles sockets))))
@@ -248,6 +281,8 @@
         (when cgroup
           (doseq [^File g (.listFiles (io/file cgroup)) :when (str/starts-with? (.getName g) "a-")]
             (close-account! rt (subs (.getName g) 2)))
+          ;; what an earlier process used is not this one's
+          (reset! (:spent rt) {})
           (spit (io/file cgroup "cgroup.subtree_control") (if (:account-cpus opts) "+memory +cpu" "+memory"))
           (watch-accounts! rt))
         (assoc rt :version version)))))
@@ -343,6 +378,12 @@
 
 (defn- held-on-disk [rt account]
   (reduce + (vals (into {} (comp (mapcat peek) (keep file-size)) (files-of rt #{account})))))
+
+(defn disk-by-account
+  "Bytes that the machines of each account take on disk, by name."
+  [rt]
+  (update-vals (dissoc (group-by first (files-of rt some?)) nil)
+               #(reduce + (vals (into {} (comp (mapcat peek) (keep file-size)) %)))))
 
 (defn limit-disk!
   "Let the machines of `account` take at most `bytes` on disk, nil for the runtime's `:account-disk`."

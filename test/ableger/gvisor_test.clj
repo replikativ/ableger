@@ -173,6 +173,29 @@
     (is (= [] (filter #(re-find #"^s" (.getName ^java.io.File %)) (file-seq (io/file (System/getenv "CGROUP") "a-other")))) "ended sandboxes leave no group")
     (is (= ::m/account (failure #(m/limit! *rt* "../x" 1))))))
 
+(deftest what-an-account-uses-adds-up
+  (let [spent #(get (m/spent *rt*) "busy" {:cpu-us 0 :byte-seconds 0})
+        seconds (fn [f] (let [{a :cpu-us} (spent)] (f) (/ (- (:cpu-us (spent)) a) 1e6)))
+        work "import time\nt=time.process_time()\nwhile time.process_time()-t<2: pass"
+        busy (boot "busy")]
+    (is (< 1.9 (seconds #(python busy work)) 6) "of a sandbox that has ended")
+    (testing "memory counts for as long as it is held"
+      (let [{a :byte-seconds} (spent)
+            _ (python busy (str (take-mb 200) "; import time; time.sleep(4)"))
+            used (/ (- (:byte-seconds (spent)) a) mb)]
+        (is (< 600 used 2500))))
+    (testing "nothing is lost or counted twice when the account closes and opens again"
+      (let [before (spent)]
+        (m/close-account! *rt* "busy")
+        (let [closed (spent)]
+          (is (every? #(<= (% before) (% closed)) [:cpu-us :byte-seconds]))
+          (is (< (- (:cpu-us closed) (:cpu-us before)) 1000000))
+          (is (= closed (spent)))
+          (is (< 1.9 (seconds #(python busy work)) 6))
+          (is (< (:cpu-us closed) (:cpu-us (spent)))))))
+    (is (pos? (get (m/disk-by-account *rt*) "busy")))
+    (m/close-account! *rt* "busy")))
+
 (deftest long-chains
   (let [end (reduce (fn [x _] (let [n (:machine (go x ["add" 1]))] (when (not= x *root*) (m/discard! *rt* x)) n)) *root* (range 40))]
     (is (= "40" (out (go end ["total"]))) "machines outlive the ones they were made from")))
