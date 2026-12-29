@@ -2,7 +2,8 @@
   "The rules of machines, against a real gVisor. Needs RUNSC, and a Python in /."
   (:require [clojure.java.io :as io] [clojure.string :as str]
             [clojure.test :refer [deftest is testing use-fixtures]]
-            [ableger.gvisor :as m])
+            [ableger.gvisor :as m]
+            ableger.shell)
   (:import [java.nio.file Files] [java.nio.file.attribute FileAttribute]))
 
 (def ^:dynamic *rt* nil)
@@ -172,6 +173,18 @@
     (is (= {:held 0} (m/usage *rt* "small")))
     (is (= [] (filter #(re-find #"^s" (.getName ^java.io.File %)) (file-seq (io/file (System/getenv "CGROUP") "a-other")))) "ended sandboxes leave no group")
     (is (= ::m/account (failure #(m/limit! *rt* "../x" 1))))))
+
+(deftest machines-share-a-root
+  (let [root (.toFile (java.nio.file.Files/createTempDirectory "root" (make-array java.nio.file.attribute.FileAttribute 0)))
+        outside (.toFile (java.nio.file.Files/createTempDirectory "outside" (make-array java.nio.file.attribute.FileAttribute 0)))
+        {:keys [mounts]} (ableger.shell/base! root "/w/resources/ableger/guest")
+        run (fn [at uid] (m/once! *rt* {:rootfs (str root) :mounts (assoc mounts "/w/test" at) :uid uid :gid uid :command ["ls" (str at "/ableger/guest.py")] :ms 20000}))]
+    (doseq [d [root outside]] (.setReadable d true false) (.setExecutable d true false))
+    (java.nio.file.Files/createSymbolicLink (.toPath (io/file root "away")) (.toPath outside) (make-array java.nio.file.attribute.FileAttribute 0))
+    ;; the first machine makes the place, and others may still enter it
+    (is (= [0 0] (mapv #(:exit (run "/some/place" %)) [0 1234])))
+    (try (run "/away/place" 0) (catch Exception _))
+    (is (empty? (.list outside)) "nothing is made outside of the root")))
 
 (deftest what-an-account-uses-adds-up
   (let [spent #(get (m/spent *rt*) "busy" {:cpu-us 0 :byte-seconds 0})

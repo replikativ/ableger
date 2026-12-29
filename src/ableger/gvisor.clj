@@ -306,6 +306,24 @@
                  (concat (map #(bind ["ro"] %) mounts) (map #(bind ["rw"] %) writes)))
    :linux {:namespaces (mapv #(hash-map :type %) ["pid" "network" "ipc" "uts" "mount"])}})
 
+(defn- mount-points!
+  "Make the directories of `spec` that something is mounted at. gVisor makes those that are missing too, in the root
+   itself, but as this process makes files: other machines with that root may then not enter them. Answers `spec`."
+  [{:keys [mounts root] :as spec}]
+  (when-not (= "/" (:path root))
+    (doseq [{:keys [type source destination]} mounts
+            :when (or (not= "bind" type) (.isDirectory (io/file source)))]
+      ;; below real directories of the root only: a link in it may lead anywhere on this host
+      (reduce (fn [^File above name]
+                (let [d (io/file above name)]
+                  (cond (Files/isSymbolicLink (.toPath d)) (reduced nil)
+                        (.isDirectory d) d
+                        (.mkdir d) (doto d (.setReadable true false) (.setExecutable true false))
+                        (.isDirectory d) d
+                        :else (reduced nil))))
+              (io/file (:path root)) (remove str/blank? (str/split destination #"/")))))
+  spec)
+
 (def sockets-at "Where machines find their sockets." "/network")
 
 (defn socket-dir
@@ -326,7 +344,7 @@
   [{:keys [sockets] :as rt} account network spec]
   (when (and network (not sockets)) (throw (ex-info "This runtime has no :sockets?" {:type ::no-sockets})))
   (let [limit (when account (value (open-group! rt account) "memory.max")) network (or network account)]
-    (cond-> spec
+    (cond-> (mount-points! spec)
       limit (assoc-in [:linux :resources :memory :limit] limit)
       (and sockets network) (update :mounts #(conj (filterv (comp not #{sockets-at} :destination) %)
                                                    (bind ["ro"] [(socket-dir rt network) sockets-at]))))))

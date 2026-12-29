@@ -18,6 +18,7 @@
    `save!` keeps the programs of a world for a later process, and `load!` lets another world go
    on with them."
   (:require [clojure.java.io :as io]
+            [clojure.string :as str]
             [dvergr.agent.process :as process]
             [dvergr.intake.jail :as jail]
             [dvergr.intake.network :as network]
@@ -52,6 +53,12 @@
                   (when-not (.startsWith path store)
                     (throw (ex-info "These packages are not where the machine finds them" {:type ::packages :directory %})))
                   (str packages-at "/" (.relativize store path)))))
+
+(defn- with-settings
+  "`env` with the variables of `base` that it does not have, and the places of programs of both."
+  [env {there :env}]
+  (cond-> (merge there env)
+    (get there "PATH") (assoc "PATH" (str/join ":" (distinct (mapcat #(some-> (get % "PATH") (str/split #":")) [env there]))))))
 
 (defn- lock!
   "Commands of one world take turns."
@@ -88,8 +95,14 @@
                  ::gvisor/runtime (if thawed? :lost (throw e))
                  (throw e))))))
 
+(defn- ended
+  "How often somebody ended the programs of the room of `world`. What stood before is not to come back,
+   also where it is frozen."
+  [{:keys [ends]} world]
+  (get (some-> ends deref) (capacity/account world) 0))
+
 (defn- run!*
-  [world open full? gate {:keys [binds installed dir env in out err timeout-ms background?]} argv]
+  [host world open full? gate {:keys [binds installed dir env in out err timeout-ms background?]} argv]
   (let [machine? (= "machine" (first argv))
         argv (cond (not machine?) argv
                    (next argv) (vec (rest argv))
@@ -110,14 +123,18 @@
     (locking lock
       (try
         (let [before (:session (spindel/get-in-world world place))
-              r (if (and before (not machine?) (full?)) ::full
-                    (if (and before (nil? (:k before))) :lost (attempt before argv)))
+              now (ended host world)
+              gone? (and before (not= now (:ended before)))
+              r (cond gone? :lost
+                      (and before (not machine?) (full?)) ::full
+                      (and before (nil? (:k before))) :lost
+                      :else (attempt before argv))
               ;; what ran before may itself no longer fit, when the limit was lowered: then no command would
               thawed? (:thawed? before)
               lost? (and before (or (= :lost r) (and (= :ended r) (#{:ended :lost} (attempt before ["true"])))))
               r (if lost?
-                  (do (tell (if (and thawed? (not= :ended r)) no-longer
-                                "The programs that were still running here were ended, because the room was at a limit."))
+                  (do (tell (if (and thawed? (not gone?) (not= :ended r)) no-longer
+                                "The programs that were still running here were ended: the room was at a limit, or somebody ended its programs or changed what they are."))
                       (spindel/update-in-world! world place dissoc :session)
                       (attempt nil argv))
                   r)]
@@ -129,7 +146,7 @@
             (do (tell "The programs of this room are at their limit on disk. End some with machine kill, or delete files that they wrote outside of the project with machine rm. Proposals and attempts that are open keep copies too.") 122)
             (:ended :lost)
             (do (tell "Ended: the programs of this room may not hold more memory." (when (and before (not lost?)) " What ran before this command goes on.")) 137)
-            (do (spindel/update-in-world! world place assoc :session (assoc (dissoc (:session r) :thawed?) :account (capacity/account world)))
+            (do (spindel/update-in-world! world place assoc :session (assoc (dissoc (:session r) :thawed?) :account (capacity/account world) :ended now))
                 ;; the next command starts from here, and a fork of the room too
                 (effects/freeze-soon! (:k (:session r)))
                 (say! out (:out r)) (say! err (:err r))
@@ -167,7 +184,7 @@
           ;; as much as its programs may take on disk
           most (gvisor/disk-limit rt account)
           owner (Files/getAttribute (.toPath (io/file (if-let [[[from]] (seq binds)] from (System/getProperty "java.io.tmpdir")))) "unix:uid" (make-array LinkOption 0))
-          work (future (try (gvisor/once! rt {:rootfs (:rootfs base) :mounts (merge (:mounts base) reads) :writes (into {} binds) :env env :cwd dir :uid owner :gid owner
+          work (future (try (gvisor/once! rt {:rootfs (:rootfs base) :mounts (merge (:mounts base) reads) :writes (into {} binds) :env (with-settings env base) :cwd dir :uid owner :gid owner
                                               :command argv :in (input in) :ms (or timeout-ms jail/default-timeout-ms) :account account :most most})
                             (finally (deliver ended true))))]
       (loop []
@@ -186,10 +203,11 @@
    answer of `ableger.shell/base!`, `gate` a function that says where its network is."
   [{:keys [rt] :as host} base gate world]
   (let [account (when (:cgroup rt) (capacity/account world))]
-    (partial run!* world
-             #(shell/open host (cond-> (with-packages base) account (assoc :account account)))
+    (fn [options argv]
+      (run!* host world
+             #(shell/open host (cond-> (with-packages (dissoc base :env)) account (assoc :account account)))
              #(boolean (and account (gvisor/disk-full? rt account) (do (System/gc) (Thread/sleep 300) (gvisor/disk-full? rt account))))
-             gate)))
+             gate (update options :env with-settings base) argv))))
 
 (defn provide-capacity!
   "Let rooms hold `:programs`, the memory of their machines, and `:program-files`, what their frozen
@@ -225,13 +243,14 @@
                session
                (let [{:keys [machine data]} (shell/frozen session) copy (gvisor/copy! rt machine account)]
                  (java.lang.ref.Reference/reachabilityFence (:k session))
-                 (assoc (shell/thaw host {:machine copy :data data}) :account account)))]
+                 (assoc (shell/thaw host {:machine copy :data data}) :account account :ended (ended host world))))]
     (spindel/update-in-world! world place (constantly {:lock (Object.) :session mine})))
   nil)
 
 (defn end!
   "End what the programs of the room of `world` left running, in its forks too."
-  [{:keys [rt]} world]
+  [{:keys [rt ends]} world]
+  (swap! ends update (capacity/account world) (fnil inc 0))
   (gvisor/close-account! rt (capacity/account world))
   nil)
 
@@ -291,10 +310,10 @@
   (let [thawed (try
                  (when-let [s (let [here #(gvisor/load! rt name {:account (capacity/account world)})]
                                 (or (here) (when (and archive ((:fetch! archive) name)) (here))))]
-                   (assoc (shell/thaw host s) :thawed? true :account (capacity/account world)))
+                   (assoc (shell/thaw host s) :thawed? true :account (capacity/account world) :ended (ended host world)))
                  (catch Exception e
                    (log/warn ::load "Saved programs cannot go on" {:name name :error (ex-message e)})
-                   {:thawed? true}))]
+                   {:thawed? true :account (capacity/account world) :ended (ended host world)}))]
     (when thawed (continue! host world thawed) true)))
 
 (defn- open-archive
@@ -314,10 +333,11 @@
    options are those of `gvisor/open-runtime`. A room gets 1 GB of memory, 10 GB on disk and two
    processors by itself, and 2 GB of the disk stay free. `:archive`, the configuration of a konserve store, gets a copy of what is
    saved (`ableger.archive`). Programs are those of this computer, or those of `:base`, options of `gvisor/boot!`
-   such as a `:rootfs` with Python and programs of its own. Answers with
+   such as a `:rootfs` with Python and programs of its own, and an `:env` for all of them. Answers with
 
      :settings   for a world, the `:run` and `:once` of its jail settings. With `:network`, a function that
-                 answers a policy of `dvergr.intake.network`, its programs reach what that allows now
+                 answers a policy of `dvergr.intake.network`, its programs reach what that allows now. A `:base` of its own is for the machine that its next
+                 first command starts: what runs goes on with the files that it has, until `:end!`
      :session    what its programs stand at now
      :continue!  let those of a world go on from a session
      :save!      keep those of a world under a name, for a later process
@@ -337,15 +357,17 @@
                                     (update :flags #(into ["--ignore-cgroups"] %))))
         ;; nobody can name the machines of an earlier process
         _ (run! #(gvisor/discard! rt %) (gvisor/machines rt))
-        host (effects/open-host rt) gates (atom {}) traffic (atom {})
+        host (assoc (effects/open-host rt) :ends (atom {})) gates (atom {}) traffic (atom {})
         guest (guest! (io/file store "guest"))
-        base (if base (assoc-in base [:mounts guest] "/guest") (shell/base! (io/file store "root") guest))
+        with-guest #(assoc-in % [:mounts guest] "/guest")
+        base (if base (with-guest base) (shell/base! (io/file store "root") guest))
         archive (when archive (open-archive rt archive))
         saver (saver host archive)]
     (provide-capacity! host #(close-gate! gates %))
-    {:settings (fn [world & [{:keys [network]}]]
-                 {:run (runner host base #(gate! host gates traffic (capacity/account world) (or network (constantly nil))) world)
-                  :once (once! host base world)})
+    {:settings (fn [world & [{:keys [network] own :base}]]
+                 (let [base (if own (with-guest own) base)]
+                   {:run (runner host base #(gate! host gates traffic (capacity/account world) (or network (constantly nil))) world)
+                    :once (once! host base world)}))
      :session session :continue! (partial continue! host) :end! (partial end! host)
      :save! (partial save! saver) :load! (partial load! {:host host} saver) :forget! #(soon! saver % ::forget)
      :spent #(merge-with merge (gvisor/spent rt) (update-vals (gvisor/disk-by-account rt) (partial hash-map :disk)) @traffic)

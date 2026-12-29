@@ -188,6 +188,31 @@
                               (str out) (str err)]) how))
       (finally (d/close-room! room) (close!)))))
 
+(deftest a-room-can-have-files-of-its-own
+  (let [image (fn [name] (let [place (doto (directory) (-> (io/file "say") (spit (str "#!/bin/sh\necho " name " $COLOR\n"))) readable!)]
+                           (.setExecutable (io/file place "say") true false)
+                           (-> (shell/base! (directory) (directory)) (assoc :env {"COLOR" name "PATH" "/home/own:/usr/bin"})
+                               (update :mounts #(into {(str place) "/home/own"} (remove (comp #{"/guest"} val)) %)))))
+        {:keys [settings close! end!]} (ableger/open! {:runsc (System/getenv "RUNSC") :store (str (directory)) :cgroup (System/getenv "CGROUP")})
+        rooms (mapv #(d/make-room {:id % :ctx (rctx/world) :store (store/make)}) [:red :blue]) root (str (directory))
+        say (fn [how room base env]
+              (let [out (ByteArrayOutputStream.)]
+                [((how (settings (:ctx room) {:base base})) {:binds [[root "/home/agent"]] :dir "/home/agent" :env (merge {"PATH" "/usr/local/bin:/usr/bin:/bin"} env) :out out :err out} ["say"])
+                 (str/trim (str out))]))
+        [red blue] (map image ["red" "blue"])]
+    (try
+      (doseq [r rooms] (spindel/with-world (:ctx r) (registry/register! r)))
+      (doseq [how [:run :once]]
+        (is (= [[0 "red red"] [0 "blue blue"]] (mapv #(say how %1 %2 {}) rooms [red blue])) how)
+        (is (= [0 "red green"] (say how (first rooms) red {"COLOR" "green"})) "a command decides about its own variables"))
+      (testing "what runs keeps its files until it ends"
+        (is (= "red" (first (str/split (second (say :run (first rooms) blue {})) #" "))))
+        ;; what is frozen does not come back either
+        (shell/frozen (ableger/session (:ctx (first rooms))))
+        (end! (:ctx (first rooms)))
+        (is (str/ends-with? (second (say :run (first rooms) blue {})) "blue blue")))
+      (finally (run! d/close-room! rooms) (close!)))))
+
 (deftest the-last-of-the-disk-is-not-for-programs
   (let [{:keys [settings close!]} (ableger/open! {:runsc (System/getenv "RUNSC") :store (str (directory)) :cgroup (System/getenv "CGROUP") :disk-reserve (quot Long/MAX_VALUE 2)})
         room (d/make-room {:id :last :ctx (rctx/world) :store (store/make)}) root (str (directory))]
