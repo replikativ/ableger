@@ -82,13 +82,14 @@
   "There is no room on the server's disk for this command. An admin of the server has to make some, or the owner of the room ends its programs.")
 
 (defn- failure
-  "What `f` answers, `:ended` when its machine took too much memory, or `:lost` when that has no
+  "What `f` answers, `:ended` when its machine took too much memory, `:died` when that ended by itself, or `:lost` when that has no
    room to start or was ended before. A `thawed?` one may not start on this server any more."
   [f thawed?]
   (try (f) (catch Throwable e
              (let [e (if (instance? java.util.concurrent.ExecutionException e) (or (ex-cause e) e) e)]
                (case (:type (ex-data e))
                  ::gvisor/memory :ended
+                 ::effects/ended :died
                  ::gvisor/too-much :too-much
                  ::gvisor/no-disk :no-disk
                  (::gvisor/no-room ::effects/lost) :lost
@@ -134,7 +135,7 @@
               lost? (and before (or (= :lost r) (and (= :ended r) (#{:ended :lost} (attempt before ["true"])))))
               r (if lost?
                   (do (tell (if (and thawed? (not gone?) (not= :ended r)) no-longer
-                                "The programs that were still running here were ended: the room was at a limit, or somebody ended its programs or changed what they are."))
+                                "The programs that were still running here were ended: the room was at a limit, somebody ended its programs or changed what they are, or their machine failed."))
                       (spindel/update-in-world! world place dissoc :session)
                       (attempt nil argv))
                   r)]
@@ -144,6 +145,8 @@
             :no-disk (do (tell no-disk) 122)
             ::full
             (do (tell "The programs of this room are at their limit on disk. End some with machine kill, or delete files that they wrote outside of the project with machine rm. Proposals and attempts that are open keep copies too.") 122)
+            :died
+            (do (tell "The machine of this workspace stopped during the command." (when before " What ran before it goes on from where it stood.")) 137)
             (:ended :lost)
             (do (tell "Ended: the programs of this room may not hold more memory." (when (and before (not lost?)) " What ran before this command goes on.")) 137)
             (do (spindel/update-in-world! world place assoc :session (assoc (dissoc (:session r) :thawed?) :account (capacity/account world) :ended now))

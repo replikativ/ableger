@@ -58,7 +58,7 @@
 (defn- end! [{:keys [rt ^Semaphore slots]} live]
   (try (gvisor/end! rt live) (finally (.release slots))))
 
-(defn- lost [] (ex-info "The program was ended while it waited: its account was full" {:type ::lost}))
+(defn- lost [] (ex-info "The program was ended while it waited" {:type ::lost}))
 
 (defn- frozen!
   "The machine of `state`, frozen now if it was not. Nil when it has none and no sandbox."
@@ -67,7 +67,9 @@
       (when-let [live (:live @state)]
         (when (gvisor/killed? rt (:id live))
           (throw (lost)))
-        (let [machine (few-at-once host #(gvisor/freeze-live! rt live))]
+        (let [machine (try (few-at-once host #(gvisor/freeze-live! rt live))
+                           (catch clojure.lang.ExceptionInfo e
+                             (throw (if (or (not= ::gvisor/runtime (:type (ex-data e))) (gvisor/running? rt (:id live))) e (lost)))))]
           (count! host :freezes)
           (swap! state assoc :machine machine)
           machine))))
@@ -142,7 +144,8 @@
       (when answer
         (try (doto ^OutputStream (:in live) (.write (.getBytes (str (json/write-str answer) "\n") "UTF-8")) .flush)
              ;; it may have ended while it waited
-             (catch java.io.IOException e (throw (if (gvisor/killed? rt (:id live)) (full) e)))))
+             (catch java.io.IOException _
+               (throw (if (gvisor/killed? rt (:id live)) (full) (ex-info "The program had ended before it got the answer" {:type ::gone}))))))
       (count! host :messages)
       (let [line (read-line! (:out live) limit)
             [op & args] (when line (json/read-str line))]
@@ -194,11 +197,19 @@
    numbers of the program depend on from here; copies need different ones. `:ms` and `:limit` bound the time and the size of the next question."
   ([k value] (resume k value nil))
   ([^Continuation k value {:keys [once? seed] :as opts}]
-   (let [host (.-host k)
-         live (take! host (.-state k) once?)]
-     ;; until here its machine must not be collected
-     (Reference/reachabilityFence k)
-     (question! host live (cond-> {:value value} seed (assoc :seed seed)) opts))))
+   (let [host (.-host k) state (.-state k)
+         ask! #(question! host % (cond-> {:value value} seed (assoc :seed seed)) opts)]
+     (try
+       (try (ask! (take! host state once?))
+            (catch clojure.lang.ExceptionInfo e
+              ;; its sandbox died while it waited. Nothing happened yet, so a copy can take the answer
+              (if (= ::gone (:type (ex-data e)))
+                (if-let [machine (:machine @state)]
+                  (ask! (with-slot host #(gvisor/continue-live! (:rt host) machine)))
+                  (throw (lost)))
+                (throw e))))
+       ;; until here its machine must not be collected
+       (finally (Reference/reachabilityFence k))))))
 
 (defn run-async
   "`(f)` on a thread of the host of `k`. Calls `(complete! result)` or `(complete! error true)`."
