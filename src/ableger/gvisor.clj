@@ -238,6 +238,12 @@
     (let [f (io/file g "memory.events")]
       (or (contains? @ended id) (not (.exists g)) (boolean (and (.exists f) (re-find #"(?m)^oom_kill [1-9]" (slurp f))))))))
 
+(defn running?
+  "Whether the sandbox `id` is still there. One can end by itself, for example when the computer ends it."
+  [rt id]
+  (let [{:keys [exit out]} (run-process (runsc rt "state" id) {:ms 30000})]
+    (and (= 0 exit) (= "running" (get (json/read-str out) "status")))))
+
 (defn- remove-sandbox! [{:keys [groups ended] :as rt} id]
   (run-process (runsc rt "delete" "-force" id) {:ms 30000})
   (when-let [g (and groups (get @groups id))]

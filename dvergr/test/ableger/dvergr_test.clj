@@ -213,6 +213,37 @@
         (is (str/ends-with? (second (say :run (first rooms) blue {})) "blue blue")))
       (finally (run! d/close-room! rooms) (close!)))))
 
+(deftest a-sandbox-that-dies-takes-little-with-it
+  (let [{:keys [settings session close!]} (ableger/open! {:runsc (System/getenv "RUNSC") :store (str (directory)) :cgroup (System/getenv "CGROUP") :incremental? (some? (System/getenv "INCREMENTAL"))})
+        room (d/make-room {:id :dies :ctx (rctx/world) :store (store/make)}) root (str (directory)) world (:ctx room)
+        sh (fn [& argv]
+             (let [out (ByteArrayOutputStream.) err (ByteArrayOutputStream.)]
+               [((:run (settings world)) {:binds [[root "/home/agent"]] :dir "/home/agent" :env {"PATH" "/usr/local/bin:/usr/bin:/bin"} :out out :err err} argv)
+                (str/trim (str out)) (str/trim (str err))]))
+        ;; all sandboxes of this room, as a computer without memory would
+        kill! (fn [] (doseq [f (file-seq (io/file (System/getenv "CGROUP") (str "a-" (capacity/account world)))) :when (= "cgroup.procs" (.getName ^File f))
+                             pid (str/split-lines (slurp f)) :when (seq pid)]
+                       (some-> (.orElse (java.lang.ProcessHandle/of (parse-long pid)) nil) .destroyForcibly))
+                (Thread/sleep 500))]
+    (try
+      (spindel/with-world world (registry/register! room))
+      (is (= [0 "" ""] (sh "sh" "-c" "echo 1 >/tmp/n; sleep 777 >/dev/null 2>&1 &")))
+      (testing "while it waits, the next command goes on from what was frozen"
+        (shell/frozen (session world))
+        (kill!)
+        (is (= [0 "1\nsleep 777" ""] (sh "sh" "-c" "cat /tmp/n; cat /proc/[0-9]*/cmdline | tr '\\0' ' ' | grep -o 'sleep 77[7]'"))))
+      (testing "during a command, only that is lost"
+        (let [r (future (sh "sh" "-c" "echo 2 >/tmp/n; sleep 60"))]
+          (Thread/sleep 3000) (kill!)
+          (let [[exit _ err] @r] (is (= 137 exit)) (is (re-find #"machine of this workspace stopped .* goes on" err))))
+        (is (= [0 "1\nsleep 777" ""] (sh "sh" "-c" "cat /tmp/n; cat /proc/[0-9]*/cmdline | tr '\\0' ' ' | grep -o 'sleep 77[7]'"))))
+      (testing "before it was frozen, the workspace starts anew and says so"
+        (with-redefs [ableger.effects/freeze-soon! (constantly nil)] (sh "true"))
+        (kill!)
+        (let [[exit out err] (sh "sh" "-c" "cat /tmp/n 2>/dev/null; echo new")]
+          (is (= [0 "new"] [exit out])) (is (re-find #"their machine failed" err))))
+      (finally (d/close-room! room) (close!)))))
+
 (deftest the-last-of-the-disk-is-not-for-programs
   (let [{:keys [settings close!]} (ableger/open! {:runsc (System/getenv "RUNSC") :store (str (directory)) :cgroup (System/getenv "CGROUP") :disk-reserve (quot Long/MAX_VALUE 2)})
         room (d/make-room {:id :last :ctx (rctx/world) :store (store/make)}) root (str (directory))]
