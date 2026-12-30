@@ -17,7 +17,8 @@
             [org.replikativ.spindel.core :as spindel])
   (:import [java.io ByteArrayOutputStream File]
            [java.nio.file Files]
-           [java.nio.file.attribute FileAttribute]))
+           [java.nio.file.attribute FileAttribute]
+           [java.util.concurrent CountDownLatch TimeUnit]))
 
 (def mb 1048576)
 (defn- directory [] (.toFile (Files/createTempDirectory "room" (into-array FileAttribute []))))
@@ -312,7 +313,11 @@
         (ableger/open! {:runsc (System/getenv "RUNSC") :store (str (directory)) :cgroup (System/getenv "CGROUP") :incremental? (some? (System/getenv "INCREMENTAL"))})
         room (d/make-room {:id :net :ctx (rctx/world) :store (store/make)}) other (d/make-room {:id :other :ctx (rctx/world) :store (store/make)})
         root (str (directory)) policies (atom {})
-        in (fn [room world] (settings world {:network #(get @policies (:id room))}))
+        revoked (CountDownLatch. 2)
+        in (fn [room world]
+             (settings world {:network #(let [policy (get @policies (:id room))]
+                                          (when (and (= :net (:id room)) (= {} policy)) (.countDown revoked))
+                                          policy)}))
         env {"PATH" "/usr/local/bin:/usr/bin:/bin"}
         sh (fn [room world command]
              (let [out (ByteArrayOutputStream.) err (ByteArrayOutputStream.)
@@ -340,10 +345,18 @@ except Exception as x: print(x)\""]
           (is (str/includes? (second (sh room (:ctx room) ask)) "403 Programs here may not get packages")))
         (testing "what still runs hears of a change without another command"
           (swap! policies assoc :net {:packages? true})
-          (sh room (:ctx room) (str "nohup sh -c 'while :; do sleep 0.2; " (str/replace ask "'" "'\\''") " > /tmp/new; mv /tmp/new /tmp/said; done' >/dev/null 2>&1 & sleep 1.5"))
-          (is (= "404 Not Found" (second (sh room (:ctx room) "cat /tmp/said"))))
+          ;; The guest makes requests in sequence. After writing the first denial it asks
+          ;; once more to acknowledge the write. No intervening shell command may refresh
+          ;; the gate's policy, or this would test the next command instead of the live one.
+          (let [probe (str "ask() { " (str/replace ask "'" "'\\''") "; }; "
+                           "while :; do ask > /tmp/new; mv /tmp/new /tmp/said; "
+                           "if grep -q ^403 /tmp/said; then ask; exit; fi; sleep 0.2; done")]
+            (is (= "404 Not Found"
+                   (second (sh room (:ctx room)
+                               (str "nohup sh -c '" probe "' >/dev/null 2>&1 & "
+                                    "timeout 15 sh -c 'until test -s /tmp/said; do sleep 0.1; done' && cat /tmp/said"))))))
           (swap! policies assoc :net {})
-          (Thread/sleep 5000)
+          (is (.await revoked 15 TimeUnit/SECONDS) "the running guest observed revocation before another command")
           (is (= "403 Programs here may not get packages" (second (sh room (:ctx room) "cat /tmp/said")))))
         (testing "a fork has the network of its room, and programs that go on elsewhere that of the other room"
           (swap! policies assoc :net {:packages? true})

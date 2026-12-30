@@ -360,6 +360,7 @@
      :load!      let a world go on from what was saved, whether there was anything
      :forget!    give up what was saved as a name
      :end!       end the programs of its room
+     :pool       sample account slots with no arguments, see gvisor/pool-status
      :spent      what the programs of each room used since this was opened, by account
                  (`dvergr.room.capacity/account`), without arguments: `gvisor/spent`, what they take
                  on disk now, `:disk`, and the bytes that they `:sent` to sites and `:received`
@@ -386,6 +387,7 @@
                     :once (once! host base world)}))
      :session session :continue! (partial continue! host) :end! (partial end! host)
      :save! (partial save! saver) :load! (partial load! {:host host} saver) :forget! #(soon! saver % ::forget)
+     :pool #(gvisor/pool-status rt)
      :spent #(merge-with merge (gvisor/spent rt) (update-vals (gvisor/disk-by-account rt) (partial hash-map :disk)) @traffic)
      :memory (:account-memory rt) :disk (:account-disk rt)
      :close! (fn []
