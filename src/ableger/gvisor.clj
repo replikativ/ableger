@@ -151,12 +151,32 @@
                  "ableger-accounts")
     (.setDaemon true) .start))
 
-(defn- open-group! ^File [{:keys [account-memory account-cpus] :as rt} account]
+(defn- partition-pool [{:keys [account-slots account-memory account-cpus cgroup] :as opts}]
+  (if-not (contains? opts :account-slots)
+    opts
+    (let [bytes (when cgroup (value (io/file cgroup) "memory.max"))
+          pages (when (and bytes (pos-int? account-slots)) (quot (quot bytes 65536) account-slots))]
+      ;; Round down even on machines with 64 KiB pages.
+      (when-not (and pages (pos? pages))
+        (throw (ex-info "Account slots need a positive count and a finite memory.max" {:type ::pool})))
+      (let [ceiling (* pages 65536)
+            cpu (io/file cgroup "cpu.max")
+            [quota period] (when (.exists cpu) (map parse-long (str/split (str/trim (slurp cpu)) #"\s+")))
+            share (when quota (/ quota period account-slots))]
+        (when (and share (< share 1/100))
+          (throw (ex-info "Each slot needs at least 10 millicpus" {:type ::pool})))
+        (cond-> (assoc opts :account-ceiling ceiling :account-memory (min ceiling (or account-memory ceiling)))
+          share (assoc :account-cpus (min share (or account-cpus share))))))))
+
+(defn- open-group! ^File [{:keys [account-memory account-cpus groups] :as rt} account]
   (let [g (group rt account)]
-    (when (.mkdirs g)
-      (when account-cpus (spit (io/file g "cpu.max") (str (long (* 100000 account-cpus)) " 100000")))
-      (spit (io/file g "cgroup.subtree_control") "+memory")
-      (write-limit! g account-memory))
+    (locking groups
+      (when (.mkdirs g)
+        (try
+          (when account-cpus (spit (io/file g "cpu.max") (str (long (* 100000 account-cpus)) " 100000")))
+          (spit (io/file g "cgroup.subtree_control") "+memory")
+          (write-limit! g account-memory)
+          (catch Throwable e (.delete g) (throw e)))))
     g))
 
 (defn account? [rt account] (.exists (group rt account)))
@@ -166,7 +186,8 @@
    `:account-memory`. It holds at once for those that run. When they already hold more, those
    that hold most are ended, one after the other."
   [{:keys [account-memory] :as rt} account memory]
-  (write-limit! (open-group! rt account) (or memory account-memory))
+  (let [limit (or memory account-memory)]
+    (write-limit! (open-group! rt account) (if-let [cap (:account-ceiling rt)] (min cap limit) limit)))
   nil)
 
 (defn- cpu-of
@@ -222,12 +243,25 @@
 (defn- join-group
   "`argv`, to start in a control group of its own that belongs to `account`."
   [{:keys [groups] :as rt} id account argv]
+  (when (and (:account-slots rt) (not account))
+    (throw (ex-info "This pool requires an account" {:type ::account})))
   (if-not account
     argv
-    (let [g (io/file (open-group! rt account) id)]
-      ;; the kernel charges the group itself to the account
-      (when-not (.mkdirs g) (throw (full rt account false)))
-      (swap! groups assoc id g)
+    (let [parent (open-group! rt account)
+          g (io/file parent id)]
+      ;; Claim before launch. Forks share the same parent and its kernel limits.
+      (locking groups
+        (when-let [slots (:account-slots rt)]
+          ;; close-account! can delete a child before its owner collects the exit.
+          (let [live (set (for [^File child (vals @groups) :when (.exists child)]
+                            (.getParentFile child)))
+                limit (value parent "memory.max")]
+            (when-not (and limit (<= limit (:account-ceiling rt)))
+              (throw (ex-info "Missing account memory limit" {:type ::pool})))
+            (when (and (not (contains? live parent)) (>= (count live) slots))
+              (throw (ex-info "All account slots are occupied" {:type ::pool-busy})))))
+        (when-not (.mkdir g) (throw (full rt account false)))
+        (swap! groups assoc id g))
       (spit (io/file g "memory.oom.group") "1")
       (into ["sh" "-c" "echo $$ > \"$0\" && exec \"$@\"" (str (io/file g "cgroup.procs"))] argv))))
 
@@ -248,7 +282,7 @@
   (run-process (runsc rt "delete" "-force" id) {:ms 30000})
   (when-let [g (and groups (get @groups id))]
     (remove-group! g)
-    (swap! groups dissoc id)
+    (when-not (.exists ^File g) (swap! groups dissoc id))
     (swap! ended disj id)))
 
 (defn- sandboxes [rt]
@@ -270,9 +304,12 @@
    in bytes; without it there is none. `:account-cpus` is how many processors the sandboxes of an account
    may use together, which needs the cpu controller. `:account-disk` is what the machines of an account may take
    on disk, see `disk`. `:disk-reserve` is how many bytes stay free on the disk of the store, whoever asks. With `:sockets?`, machines find sockets of the host, see `socket-dir`. What an earlier process left unfinished is removed.
-   One runtime per store at a time."
+   Optional :account-slots bounds concurrently resident accounts. Each account gets at most
+   one equal share of memory.max and, if finite, cpu.max, even after limit!. A new account
+   gets ::pool-busy until another releases its last sandbox. One runtime per store at a time."
   [{:keys [store cgroup] :as opts}]
-  (let [store (io/file store) machines (io/file store "machines") saved (io/file store "saved") work (io/file store "work") state (io/file store "state")
+  (let [opts (partition-pool opts)
+        store (io/file store) machines (io/file store "machines") saved (io/file store "saved") work (io/file store "work") state (io/file store "state")
         sockets (when (:sockets? opts) (io/file store "net"))]
     (run! #(.mkdirs ^File %) (cond-> [machines saved work state] sockets (conj sockets)))
     (when sockets (Files/setPosixFilePermissions (.toPath sockets) (PosixFilePermissions/fromString "rwx------")))

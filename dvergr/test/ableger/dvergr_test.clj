@@ -383,3 +383,10 @@ except Exception as x: print(x)\""]
             (is (= 1 (run "yes | head -c 300000000; sleep 30")) "one that prints without end is ended")
             (close-gate!)))
         (finally (run! d/close-room! [room other]) (close!))))))
+
+(deftest busy-is-not-a-lost-session
+  (doseq [thawed? [true false]]
+    (is (= :pool-busy
+           (#'ableger/failure
+            #(deref (future (throw (ex-info "Busy" {:type :ableger.gvisor/pool-busy}))))
+            thawed?)))))

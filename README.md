@@ -64,6 +64,19 @@ most 16 MB, the sandbox that holds most is ended with `:ableger.gvisor/memory`, 
 enough. The machine it was copied from can go on. Programs see the
 limit as the memory of their computer.
 
+For a shared server, pass `:account-slots 2` to `open-runtime` to admit two resident
+accounts at once. This requires a dedicated cgroup with a finite `memory.max` and
+an account on every launch. Set the pool limits before opening the runtime and
+keep them fixed. With 512 MiB and `cpu.max` of `50000 100000`, each account gets
+at most 256 MiB and 0.25 CPU across all its guests. Smaller limits still apply.
+A finite CPU budget must provide at least 10 millicpus per slot. Leave headroom
+for the host and kernel. Without a finite CPU budget only memory is divided.
+
+An idle live sandbox holds its slot. Frozen machines do not. When all slots are
+occupied, a new account gets `:ableger.gvisor/pool-busy` (Dvergr exit 75).
+Retry after another account releases its last live sandbox. There is no wait
+queue or borrowing unused shares. Without `:account-slots` admission is unchanged.
+
 ### Saving
 
 ```clojure

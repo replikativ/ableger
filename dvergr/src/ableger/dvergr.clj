@@ -88,6 +88,8 @@
 (def ^:private no-disk
   "There is no room on the server's disk for this command. An admin of the server has to make some, or the owner of the room ends its programs.")
 
+(def ^:private pool-busy "All machine slots are busy. Try again later. This command did not start.")
+
 (defn- failure
   "What `f` answers, `:ended` when its machine took too much memory, `:died` when that ended by itself, or `:lost` when that has no
    room to start or was ended before. A `thawed?` one may not start on this server any more."
@@ -99,6 +101,7 @@
                  ::effects/ended :died
                  ::gvisor/too-much :too-much
                  ::gvisor/no-disk :no-disk
+                 ::gvisor/pool-busy :pool-busy
                  (::gvisor/no-room ::effects/lost) :lost
                  ::gvisor/runtime (if thawed? :lost (throw e))
                  (throw e))))))
@@ -149,6 +152,7 @@
           ;; what a command did that was stopped is not in the world: the session before it stays
           (case r
             ::stopped 130
+            :pool-busy (do (tell pool-busy) 75)
             :no-disk (do (tell no-disk) 122)
             ::full
             (do (tell "The programs of this room are at their limit on disk. End some with machine kill, or delete files that they wrote outside of the project with machine rm. Proposals and attempts that are open keep copies too.") 122)
@@ -203,6 +207,7 @@
           (cond (stopped turn) (do (future-cancel work) (deref ended 60000 nil) 130)
                 (= :too-much r) (do (say! err (.getBytes (str "Ended: this " (when most (str "takes more than the " (quot most 1048576) " MB on disk that this room may use, or ")) "prints too much.\n"))) 1)
                 (nil? r) (recur)
+                (= :pool-busy r) (do (say! err (.getBytes (str pool-busy "\n"))) 75)
                 (= :no-disk r) (do (say! err (.getBytes (str no-disk "\n"))) 122)
                 (keyword? r) (do (say! err (.getBytes "Ended: the programs of this room may not hold more memory.\n")) 137)
                 :else (do (say! out (.getBytes ^String (:out r) "UTF-8")) (say! err (.getBytes ^String (:err r) "UTF-8"))
