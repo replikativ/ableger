@@ -61,9 +61,16 @@
     (get there "PATH") (assoc "PATH" (str/join ":" (distinct (mapcat #(some-> (get % "PATH") (str/split #":")) [env there]))))))
 
 (defn- lock!
-  "Commands of one world take turns."
+  "Commands of one world take turns. A fork inherits the session but gets
+   its own lock on first use. World ids are unique within a fork family."
   [world]
-  (:lock (get-in (spindel/update-in-world! world place #(or % {:lock (Object.)})) place)))
+  (let [id (spindel/world-id world)
+        state (spindel/update-in-world! world place
+                                        (fn [entry]
+                                          (if (= id (:world-id entry))
+                                            entry
+                                            (assoc entry :world-id id :lock (Object.)))))]
+    (:lock (get-in state place))))
 
 (defn- stopped [turn] (and turn (process/aborted? turn)))
 
@@ -247,7 +254,8 @@
                (let [{:keys [machine data]} (shell/frozen session) copy (gvisor/copy! rt machine account)]
                  (java.lang.ref.Reference/reachabilityFence (:k session))
                  (assoc (shell/thaw host {:machine copy :data data}) :account account :ended (ended host world))))]
-    (spindel/update-in-world! world place (constantly {:lock (Object.) :session mine})))
+    (locking (lock! world)
+      (spindel/update-in-world! world place assoc :session mine)))
   nil)
 
 (defn end!

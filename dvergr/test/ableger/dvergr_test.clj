@@ -3,6 +3,7 @@
   (:require [clojure.java.io :as io]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
+            [dvergr.agent.process :as process]
             [dvergr.discourse :as d]
             [dvergr.room.capacity :as capacity]
             [dvergr.room.registry :as registry]
@@ -109,6 +110,57 @@
         (capacity/on-level! ::test nil)
         (is (empty? (filter #(str/starts-with? (.getName ^java.io.File %) "a-") (.listFiles (io/file (System/getenv "CGROUP"))))) "a closed room holds nothing")
         (close!)))))
+
+(deftest forks-can-run-at-the-same-time-from-one-machine
+  (let [{:keys [settings close!]} (ableger/open! {:runsc (System/getenv "RUNSC") :store (str (directory)) :cgroup (System/getenv "CGROUP")
+                                                  :account-memory (* 300 mb) :incremental? (some? (System/getenv "INCREMENTAL"))})
+        room (d/make-room {:id :parallel :ctx (rctx/world) :store (store/make)})
+        world (:ctx room)
+        sh (fn [w command]
+             (let [out (ByteArrayOutputStream.) err (ByteArrayOutputStream.)
+                   exit ((:run (settings w)) {:binds [[(str (directory)) "/home/agent"]] :dir "/home/agent"
+                                              :env {"PATH" "/usr/local/bin:/usr/bin:/bin"} :out out :err err}
+                                             ["sh" "-c" command])]
+               [exit (str/trim (str out)) (str/trim (str err))]))]
+    (try
+      (spindel/with-world world (registry/register! room))
+      (is (= [0 "" ""] (sh world "echo parent > /tmp/state")))
+      (let [a (spindel/with-world world (forks/fork! room))
+            b (spindel/with-world world (forks/fork! room))]
+        (try
+          ;; Neither fork can get past this point until both have entered shell/run.
+          ;; Do not depend on the scheduler or the speed of the guest.
+          (let [run shell/run both (java.util.concurrent.CountDownLatch. 2)]
+            (with-redefs [shell/run (fn [session opts argv]
+                                      (.countDown both)
+                                      (when-not (.await both 10 java.util.concurrent.TimeUnit/SECONDS)
+                                        (throw (ex-info "The forks queued behind each other" {})))
+                                      (run session opts argv))]
+              (let [left (future (sh (:ctx a) "cat /tmp/state; echo left > /tmp/state"))
+                    right (future (sh (:ctx b) "cat /tmp/state; echo right > /tmp/state"))]
+                (is (= [0 "parent" ""] @left))
+                (is (= [0 "parent" ""] @right)))))
+          (is (= [0 "left" ""] (sh (:ctx a) "cat /tmp/state")))
+          (is (= [0 "right" ""] (sh (:ctx b) "cat /tmp/state")))
+          (is (= [0 "parent" ""] (sh world "cat /tmp/state")))
+          (is (apply = (map #(capacity/account (:ctx %)) [room a b])))
+          (testing "two commands of one fork take turns"
+            (let [append #(sh (:ctx a) "x=$(cat /tmp/state); sleep 0.1; echo ${x}x > /tmp/state")
+                  first-call (future (append))
+                  second-call (future (append))]
+              (is (= [0 "" ""] @first-call @second-call))
+              (is (= [0 "leftxx" ""] (sh (:ctx a) "cat /tmp/state")))))
+          (testing "a stopped command leaves its fork at the previous machine"
+            (let [entered (promise) status (atom :running)]
+              (with-redefs [shell/run (fn [& _] (deliver entered true) @(promise))]
+                (let [work (future (binding [process/*current-process* {:status-signal status}]
+                                     (sh (:ctx a) "echo cancelled > /tmp/state")))]
+                  (is (deref entered 10000 false))
+                  (reset! status :aborted)
+                  (is (= [130 "" ""] (deref work 10000 nil)))))
+              (is (= [0 "leftxx" ""] (sh (:ctx a) "cat /tmp/state")))))
+          (finally (d/discard a) (d/discard b))))
+      (finally (d/close-room! room) (close!)))))
 
 (deftest the-programs-of-a-room-outlive-the-server
   (let [store (str (directory)) archive {:backend :file :path (str (directory) "/archive") :id #uuid "6b0c5a0e-3a52-4f54-9f0e-0f4a7a5f1c11"}
