@@ -298,3 +298,41 @@
           (is (< (:held (size)) (* 1.2 one)))
           (m/discard! *rt* c)))
       (is (zero? (:held (size)))))))
+
+(deftest account-slots
+  (let [dir (io/file *store* "pool-test")
+        opts {:cgroup dir :account-slots 2}
+        mb 1048576]
+    (.mkdir dir)
+    (spit (io/file dir "memory.max") "max")
+    (is (= ::m/pool (failure #(#'m/partition-pool opts))))
+    (spit (io/file dir "memory.max") (inc (* 512 mb)))
+    (spit (io/file dir "cpu.max") "25000 50000")
+    (is (= ::m/pool (failure #(#'m/partition-pool (assoc opts :account-slots 0)))))
+    (let [limits (#'m/partition-pool opts)
+          rt (merge *rt* (dissoc limits :cgroup :account-cpus))
+          start #(m/start-live! rt {:account % :rootfs "/" :command ["sleep" "90"]})
+          active (atom [])
+          keep! (fn [account] (swap! active conj (start account)))
+          gate (promise)]
+      (is (= 1/4 (:account-cpus limits)))
+      (is (= (* 256 mb) (:account-memory rt)))
+      (try
+        (is (= ::m/account (failure #(keep! nil))))
+        (keep! "first")
+        (keep! "first")
+        (m/limit! rt "first" (* 512 mb))
+        (is (= (* 256 mb) (:limit (m/usage rt "first"))))
+        (let [race (mapv (fn [account] (future @gate (failure #(keep! account)))) ["second" "third"])]
+          (deliver gate true)
+          (is (= {nil 1 ::m/pool-busy 1} (frequencies (map deref race)))))
+        (m/end! rt (first @active))
+        (swap! active subvec 1)
+        (is (= ::m/pool-busy (failure #(keep! "fourth"))))
+        (m/end! rt (first @active))
+        (swap! active subvec 1)
+        (keep! "fourth")
+        (is (= 2 (count @active)))
+        (finally
+          (run! #(m/end! rt %) @active)
+          (run! #(m/close-account! rt %) ["first" "second" "third" "fourth"]))))))
