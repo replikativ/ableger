@@ -240,6 +240,19 @@
   (ex-info (if running? "The machine was ended: its account may not hold more memory" "The account has no memory left for a machine")
            (merge {:type (if running? ::memory ::no-room) :account account} (usage rt account))))
 
+(defn- resident-accounts [groups]
+  ;; close-account! can delete a child before its owner collects the exit.
+  (set (for [^File child (vals groups) :when (.exists child)]
+         (.getParentFile child))))
+
+(defn pool-status
+  "Occupancy and refused admissions since open, or nil for an unpartitioned pool.
+   A sample observes the same child groups as admission, without holding its lock."
+  [{:keys [account-slots groups pool-refusals]}]
+  (when account-slots
+    {:slots account-slots :occupied (count (resident-accounts @groups))
+     :refusals @pool-refusals}))
+
 (defn- join-group
   "`argv`, to start in a control group of its own that belongs to `account`."
   [{:keys [groups] :as rt} id account argv]
@@ -252,13 +265,12 @@
       ;; Claim before launch. Forks share the same parent and its kernel limits.
       (locking groups
         (when-let [slots (:account-slots rt)]
-          ;; close-account! can delete a child before its owner collects the exit.
-          (let [live (set (for [^File child (vals @groups) :when (.exists child)]
-                            (.getParentFile child)))
+          (let [live (resident-accounts @groups)
                 limit (value parent "memory.max")]
             (when-not (and limit (<= limit (:account-ceiling rt)))
               (throw (ex-info "Missing account memory limit" {:type ::pool})))
             (when (and (not (contains? live parent)) (>= (count live) slots))
+              (swap! (:pool-refusals rt) inc)
               (throw (ex-info "All account slots are occupied" {:type ::pool-busy})))))
         (when-not (.mkdir g) (throw (full rt account false)))
         (swap! groups assoc id g))
@@ -316,7 +328,7 @@
     (let [channel (.getChannel (java.io.RandomAccessFile. (io/file store "lock") "rw"))
           lock (try (.tryLock channel) (catch java.nio.channels.OverlappingFileLockException _ nil))]
       (when-not lock (.close channel) (throw (ex-info "Another runtime uses this store" {:type ::in-use :store (str store)})))
-      (let [rt (assoc opts :machines machines :saved saved :work work :state state :sockets sockets :channel channel :groups (atom {}) :ended (atom #{}) :spent (atom {}) :disk-limits (atom {}) :reserved (atom {}))
+      (let [rt (assoc opts :machines machines :saved saved :work work :state state :sockets sockets :channel channel :groups (atom {}) :pool-refusals (atom 0) :ended (atom #{}) :spent (atom {}) :disk-limits (atom {}) :reserved (atom {}))
             version (first (str/split-lines (:out (run-process [(:runsc opts) "--version"] {}))))]
         (run! #(remove-sandbox! rt %) (sandboxes rt))
         (run! delete-tree! (concat (.listFiles work) (when sockets (.listFiles sockets))))

@@ -318,9 +318,12 @@
       (is (= 1/4 (:account-cpus limits)))
       (is (= (* 256 mb) (:account-memory rt)))
       (try
+        (is (nil? (m/pool-status *rt*)))
+        (is (= {:slots 2 :occupied 0 :refusals 0} (m/pool-status rt)))
         (is (= ::m/account (failure #(keep! nil))))
         (keep! "first")
         (keep! "first")
+        (is (= 1 (:occupied (m/pool-status rt))))
         (m/limit! rt "first" (* 512 mb))
         (is (= (* 256 mb) (:limit (m/usage rt "first"))))
         (let [race (mapv (fn [account] (future @gate (failure #(keep! account)))) ["second" "third"])]
@@ -331,8 +334,10 @@
         (is (= ::m/pool-busy (failure #(keep! "fourth"))))
         (m/end! rt (first @active))
         (swap! active subvec 1)
+        (is (= {:slots 2 :occupied 1 :refusals 2} (m/pool-status rt)))
         (keep! "fourth")
         (is (= 2 (count @active)))
+        (is (= {:slots 2 :occupied 2 :refusals 2} (m/pool-status rt)))
         (finally
           (run! #(m/end! rt %) @active)
           (run! #(m/close-account! rt %) ["first" "second" "third" "fourth"]))))))
