@@ -257,7 +257,7 @@ which needs Python and an empty directory `/guest`.
 Released versions work, and save and load all memory of a machine each time. `:incremental? true` saves
 only what changed and lets copies share memory. It needs [simVisor](https://github.com/replikativ/simvisor),
 our experimental fork of gVisor, at
-[release-20261226.0-simvisor.3](https://github.com/replikativ/simvisor/releases/tag/release-20261226.0-simvisor.3),
+[release-20261231.0-simvisor.1](https://github.com/replikativ/simvisor/releases/tag/release-20261231.0-simvisor.1),
 which has a build for x86-64. Keep the build that saved a checkpoint to restore it.
 Copies of one machine can then learn from access times which of its memory
 the others use, so don't share machines between users that must not learn anything about each other.
