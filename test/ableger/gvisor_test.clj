@@ -250,11 +250,15 @@
         (try
           (let [copy (m/continue-live! *rt* machine)]
             (try
-              (when-let [stats (m/restore-stats *rt* copy)]
-                (is (:incremental? *rt*))
-                (is (nat-int? (:loaded-bytes stats)))
-                (is (every? nat-int? (vals stats)))
-                (is (<= (:loaded-bytes stats) (:loaded-bytes (m/restore-stats *rt* copy)))))
+              (let [stats (m/restore-stats *rt* copy)]
+                (when (System/getenv "EXPECT_RESTORE_STATS")
+                  (is (some? stats)))
+                (when stats
+                  (is (:incremental? *rt*))
+                  (is (= #{:loaded-bytes :waits :wait-ns :views :view-bytes :revoked-views :revocation-failures}
+                         (set (keys stats))))
+                  (is (every? nat-int? (vals stats)))
+                  (is (<= (:loaded-bytes stats) (:loaded-bytes (m/restore-stats *rt* copy))))))
               (finally (m/end! *rt* copy))))
           (finally (m/discard! *rt* machine))))
       (finally (m/end! *rt* live)))))
