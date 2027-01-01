@@ -262,6 +262,18 @@ which has a build for x86-64. Keep the build that saved a checkpoint to restore 
 Copies of one machine can then learn from access times which of its memory
 the others use, so don't share machines between users that must not learn anything about each other.
 
+For diagnostics, call `(m/restore-stats rt live)` on a running copy before and after
+the operation you want to measure. This queries `runsc events --stats` once. It returns
+nil on builds without the [experimental counters](https://github.com/replikativ/simvisor/pull/2)
+and on machines started without an on-demand restore. No polling is enabled.
+
+- `:loaded-bytes`, `:waits` and `:wait-ns` count completed page loads in the main memory
+  file and the waits they satisfied. Concurrent wait times add up.
+- `:views` and `:view-bytes` count temporary shared mappings, including repeated views
+  and aliases. Use `usage` for actual memory held.
+- `:revoked-views` counts views removed to load local backing. A failed attempt to
+  remove mappings increments `:revocation-failures`.
+
 gVisor needs to create user namespaces and, for accounts, a control group that is delegated to it.
 Some distributions allow the former only to programs with an AppArmor profile.
 
