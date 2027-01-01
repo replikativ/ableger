@@ -842,6 +842,22 @@
            (when (:incremental? rt) dir)
            (concat ["restore" "-image-path" (io/file dir "image")] (when (:incremental? rt) ["-on-demand"])))))
 
+(defn restore-stats
+  "Cumulative on-demand restore counters for a live sandbox, or nil when
+   runsc reports none. Calls runsc once. Compare snapshots around a phase
+   of interest. View bytes include aliases and wait times can overlap."
+  [rt {:keys [id]}]
+  (when-not (and (string? id) (re-matches #"s[0-9a-f-]{36}" id))
+    (throw (ex-info "Expected a live sandbox" {:type ::runtime})))
+  (let [{:keys [out]} (runsc! rt "read restore counters" {} "events" "--stats" id)]
+    (when-let [stats (get-in (json/read-str out) ["data" "restore"])]
+      (into {} (for [k [:loaded-bytes :waits :wait-ns :views :view-bytes :revoked-views :revocation-failures]
+                     :let [v (get stats (str/replace (name k) "-" "_"))]
+                     :when (some? v)]
+                 (do (when-not (and (integer? v) (<= 0 v))
+                       (throw (ex-info "Invalid restore counter" {:type ::runtime :counter k})))
+                     [k v]))))))
+
 (defn freeze-live!
   "The live sandbox as a machine. The sandbox runs on, and the next machine shares the memory
    that does not change until then."

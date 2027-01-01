@@ -230,6 +230,35 @@
                            (if (or (neg? c) (= c 10)) (str sb) (recur (.append sb (char c)))))))]
     (deref answer 20000 :no-answer)))
 
+(deftest reading-restore-counters
+  (let [id (str "s" (random-uuid))
+        read-stats (fn [body]
+                     (with-redefs-fn {#'m/runsc! (fn [_ _ _ & args]
+                                                   (is (= ["events" "--stats" id] args))
+                                                   {:out body})}
+                       #(m/restore-stats *rt* {:id id})))]
+    (is (nil? (read-stats "{\"data\":{}}")))
+    (is (= {:view-bytes 4294967296 :wait-ns 0}
+           (read-stats "{\"data\":{\"restore\":{\"view_bytes\":4294967296,\"wait_ns\":0,\"future\":1}}}")))
+    (is (= ::m/runtime (failure #(read-stats "{\"data\":{\"restore\":{\"waits\":-1}}}"))))))
+
+(deftest restore-counters
+  (let [live (m/start-live! *rt* {:rootfs "/" :command ["sleep" "60"] :reseed :same})]
+    (try
+      (is (nil? (m/restore-stats *rt* live)))
+      (let [machine (m/freeze-live! *rt* live)]
+        (try
+          (let [copy (m/continue-live! *rt* machine)]
+            (try
+              (when-let [stats (m/restore-stats *rt* copy)]
+                (is (:incremental? *rt*))
+                (is (nat-int? (:loaded-bytes stats)))
+                (is (every? nat-int? (vals stats)))
+                (is (<= (:loaded-bytes stats) (:loaded-bytes (m/restore-stats *rt* copy)))))
+              (finally (m/end! *rt* copy))))
+          (finally (m/discard! *rt* machine))))
+      (finally (m/end! *rt* live)))))
+
 (deftest a-running-machine-freezes-what-changed
   (let [rt *rt* size #(.length (io/file (:machines rt) (:id %) "image" "pages.img"))
         live (m/start-live! rt {:rootfs "/" :command ["python3" "/test/keeps.py"] :env {"MB" 64 "PYTHONDONTWRITEBYTECODE" 1} :reseed :same
