@@ -3,7 +3,7 @@
 # Arguments: test namespaces. ALIASES adds deps aliases, ARCHIVE a konserve store, INCREMENTAL=1 needs a gVisor with incremental checkpoints.
 set -e
 cd "$(dirname "$0")/.."
-[ $# = 0 ] && set -- ableger.gvisor-test ableger.effects-test ableger.shell-test
+[ $# = 0 ] && set -- ableger.gvisor-test ableger.backend-test ableger.effects-test ableger.shell-test
 N=$(nproc); [ "$N" -lt 8 ] || N=8
 CP=${CP:-$(clojure -A:test$ALIASES -Spath)}
 exec docker run --rm --memory "${MEM:-8g}" --cpus "${CPUS:-$N}" --network ${NET:-none} \

@@ -126,6 +126,22 @@ A continuation is a sandbox that waits, a frozen machine, or both. `{:once? true
 that a continuation is not resumed again: then nothing is frozen, and an effect costs a
 message. What nobody can reach any more is given back.
 
+### Choosing a program backend
+
+Pass a runtime from `ableger.gvisor/open-runtime` to `open-host` as above for
+simVisor or upstream gVisor. A host can also take an implementation of
+[`ableger.backend/Backend`](src/ableger/backend.clj). It starts, freezes, resumes
+and ends machines for that host. The host schedules continuations and exchanges
+JSON lines with each live program. Foerster uses the same interface for either.
+The runtime defines the supported start options and snapshot format. Only pass
+a snapshot to a compatible runtime.
+
+Finish outstanding work and call `e/close-host!` before closing the runtime.
+It ends waiting programs and releases all snapshots owned by the host, including
+those passed to `e/from-machine`. A snapshot returned by `e/machine` is borrowed.
+Make an independent copy before closing the host if you want to keep it.
+Other hosts can keep using the same runtime.
+
 ## Foerster
 
 ```clojure
