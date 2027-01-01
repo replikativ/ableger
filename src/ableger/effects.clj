@@ -21,7 +21,7 @@
            [java.util.concurrent.locks ReentrantReadWriteLock]
            [java.util.concurrent ConcurrentHashMap Executors ExecutorService ScheduledExecutorService Semaphore ThreadFactory TimeUnit]))
 
-(deftype Continuation [host state])
+(deftype Continuation [host state ^ReentrantReadWriteLock readers])
 
 (def ^:private ^Cleaner cleaner (Cleaner/create))
 
@@ -155,7 +155,7 @@
                     (if (= 10 (aget buffer (dec n))) (.toString out "UTF-8") (recur))))))))
 
 (defn- continuation [{:keys [^ExecutorService threads] :as host} state]
-  (let [k (Continuation. host state)]
+  (let [k (Continuation. host state (ReentrantReadWriteLock.))]
     (.add ^java.util.Set (:states host) state)
     (.register cleaner k (fn [] (try (.execute threads #(drop! host state))
                                      (catch java.util.concurrent.RejectedExecutionException _))))
@@ -167,12 +167,19 @@
   [host machine]
   (while-open host #(continuation host (atom {:machine machine}))))
 
+(defn- check-timeout! [{:keys [ms] :or {ms 60000}}]
+  (when-not (and (integer? ms) (<= 0 ms Long/MAX_VALUE))
+    (throw (IllegalArgumentException. ":ms must be a nonnegative integer in milliseconds"))))
+
 (defn- question!
   "Send `answer`, unless the program was just started, and wait for its next question."
   [{:keys [^ScheduledExecutorService clock backend] :as host} live answer {:keys [ms limit] :or {ms 60000 limit 1000000}}]
-  (let [late? (atom false) given? (atom false)
-        end-it! #(when (compare-and-set! given? false true) (end! host live))
-        alarm (.schedule clock ^Runnable #(do (reset! late? true) (end-it!)) (long ms) TimeUnit/MILLISECONDS)]
+  ;; Exactly one of the deadline, the reader or a new continuation takes
+  ;; ownership. A buffered reply arriving after the deadline cannot win.
+  (let [owner (atom nil)
+        finish! (fn [reason] (when (compare-and-set! owner nil reason) (end! host live) true))
+        alarm (try (.schedule clock ^Runnable #(finish! :timeout) (long ms) TimeUnit/MILLISECONDS)
+                   (catch Throwable e (finish! :ended) (throw e)))]
     (try
       (when answer
         (try (doto ^OutputStream (:in live) (.write (.getBytes (str (json/write-str answer) "\n") "UTF-8")) .flush)
@@ -187,16 +194,16 @@
           (nil? op) (throw (or (backend/resource-error backend live)
                                (ex-info "The program ended without an answer" {:type ::ended})))
           (= "error" op) (throw (ex-info (str "The program failed: " (first args)) {:type ::program :trace (first args)}))
-          (= "return" op) (do (end-it!) {:op op :args (vec args)})
-          (not (compare-and-set! given? false true)) (throw (ex-info "late" {}))
+          (= "return" op) (if (finish! :ended) {:op op :args (vec args)} (throw (ex-info "late" {})))
+          (not (compare-and-set! owner nil :continued)) (throw (ex-info "late" {}))
           :else
           (let [state (atom {:live live})]
             (waits! host state)
             {:op op :args (vec args) :k (continuation host state)})))
       (catch Throwable e
         (.cancel alarm false)
-        (end-it!)
-        (throw (if @late? (ex-info "The program took too long" {:type ::timeout :ms ms}) e))))))
+        (finish! :ended)
+        (throw (if (= :timeout @owner) (ex-info "The program took too long" {:type ::timeout :ms ms}) e))))))
 
 (defn- with-slot [{:keys [^Semaphore slots] :as host} f]
   (slot! host)
@@ -206,6 +213,7 @@
 (defn start
   "Start a program with the backend's options and return its first question."
   [{:keys [backend] :as host} opts]
+  (check-timeout! opts)
   (while-open host (fn [] (question! host (with-slot host #(backend/start! backend opts)) nil opts))))
 
 (defn- take!
@@ -232,21 +240,25 @@
    numbers of the program depend on from here; copies need different ones. `:ms` and `:limit` bound the time and the size of the next question."
   ([k value] (resume k value nil))
   ([^Continuation k value {:keys [once? seed] :as opts}]
+   (check-timeout! opts)
    (let [host (.-host k) state (.-state k)
+         lock (.readLock (.-readers k))
          ask! #(question! host % (cond-> {:value value} seed (assoc :seed seed)) opts)]
+     ;; Concurrent restores can share the snapshot. Explicit discard must
+     ;; wait for all of them, including a retry after a failed write.
+     (.lock lock)
      (try
        (while-open host
                    (fn []
                      (try (ask! (take! host state once?))
                           (catch clojure.lang.ExceptionInfo e
-                  ;; A sandbox that died while waiting never saw the answer.
+                            ;; A sandbox that died while waiting never saw the answer.
                             (if (= ::gone (:type (ex-data e)))
                               (if-let [machine (:machine @state)]
                                 (ask! (with-slot host #(backend/restore! (:backend host) machine)))
                                 (throw (lost)))
                               (throw e))))))
-       ;; until here its machine must not be collected
-       (finally (Reference/reachabilityFence k))))))
+       (finally (.unlock lock) (Reference/reachabilityFence k))))))
 
 (defn run-async
   "`(f)` on a thread of the host of `k`. Calls `(complete! result)` or `(complete! error true)`."
@@ -282,4 +294,7 @@
 (defn discard!
   "Give back what `k` holds now, not when it is collected."
   [^Continuation k]
-  (drop! (.-host k) (.-state k)))
+  (let [lock (.writeLock (.-readers k))]
+    (.lock lock)
+    (try (drop! (.-host k) (.-state k))
+         (finally (.unlock lock)))))

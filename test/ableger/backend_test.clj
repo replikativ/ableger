@@ -136,3 +136,61 @@
     (is (= ::failed (kind #(e/close-host! host))))
     (is (= #{:first :broken :last} @released))
     (is (every? #(= ::e/closed (kind (fn [] (e/machine %)))) ks))))
+
+(deftest invalid-timeout-never-takes-a-slot
+  (let [{:keys [host events]} (fixture "A")]
+    (try
+      (is (thrown? IllegalArgumentException (e/start host {:ms nil})))
+      (is (empty? @events))
+      (let [k (:k (e/start host :first))]
+        (is (thrown? IllegalArgumentException (e/resume k 1 {:once? true :ms nil})))
+        (is (= ["return" [1]] ((juxt :op :args) (e/resume k 1 {:once? true})))))
+      (finally (e/close-host! host)))))
+
+(deftest scheduling-failure-releases-machine
+  (let [{:keys [host events]} (fixture "A")]
+    (try
+      (.shutdown (:clock host))
+      (is (thrown? java.util.concurrent.RejectedExecutionException (e/start host :first)))
+      (is (= [[:start :first] [:end :first]] @events))
+      (is (= 1 (.availablePermits (:slots host))))
+      (finally (e/close-host! host)))))
+
+(deftest a-buffered-return-after-timeout-is-late
+  (let [ended (promise)
+        backend (reify b/Backend
+                  (start! [_ _]
+                    {:out (proxy [ByteArrayInputStream] [(byte-array 0)]
+                            (read [buf]
+                              (deref ended 5000 nil)
+                              (let [line (.getBytes "[\"return\",1]\n" "UTF-8")]
+                                (System/arraycopy line 0 buf 0 (alength line))
+                                (alength line))))})
+                  (end! [_ _] (deliver ended true)))
+        host (e/open-host backend)]
+    (try (is (= ::e/timeout (kind #(e/start host {:ms 10}))))
+         (finally (e/close-host! host)))))
+
+(deftest discard-waits-for-concurrent-restores
+  (let [started (java.util.concurrent.CountDownLatch. 2)
+        finish (promise) discarded (promise)
+        backend (reify b/Backend
+                  (restore! [_ _]
+                    (.countDown started)
+                    @finish
+                    {:in (ByteArrayOutputStream.)
+                     :out (ByteArrayInputStream. (.getBytes "[\"return\",1]\n" "UTF-8"))})
+                  (discard! [_ _] (deliver discarded true))
+                  (end! [_ _]))
+        host (e/open-host backend {:parallel 2})
+        k (e/from-machine host :shared)
+        copies (mapv #(future (e/resume k %)) [1 2])]
+    (try
+      (is (.await started 5 java.util.concurrent.TimeUnit/SECONDS))
+      (let [dropper (future (e/discard! k))]
+        (is (= :pending (deref discarded 100 :pending)))
+        (deliver finish true)
+        (doseq [f copies] (is (= [1] (:args (deref f 5000 nil)))))
+        (is (nil? (deref dropper 5000 :timeout)))
+        (is (realized? discarded)))
+      (finally (deliver finish true) (e/close-host! host)))))

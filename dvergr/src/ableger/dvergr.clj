@@ -395,4 +395,4 @@
                (when archive ((:close! archive)))
                (run! #(capacity/provide! % nil) [:programs :program-files])
                (run! #(close-gate! gates %) (keys @gates))
-               (effects/close-host! host) (gvisor/close-runtime! rt))}))
+               (try (effects/close-host! host) (finally (gvisor/close-runtime! rt))))}))

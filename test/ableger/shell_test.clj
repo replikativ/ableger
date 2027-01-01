@@ -14,7 +14,7 @@
     (let [rt (m/open-runtime {:runsc (System/getenv "RUNSC") :flags ["--ignore-cgroups"] :store (str (directory))
                               :incremental? (some? (System/getenv "INCREMENTAL"))})
           host (effects/open-host rt)]
-      (try (binding [*host* host] (f)) (finally (effects/close-host! host) (m/close-runtime! rt))))))
+      (try (binding [*host* host] (f)) (finally (try (effects/close-host! host) (finally (m/close-runtime! rt))))))))
 
 (defn- open [] (shell/open *host* (shell/base! (directory) (str (System/getProperty "user.dir") "/resources/ableger/guest"))))
 (defn- sh [session root command & [opts]]

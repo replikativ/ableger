@@ -20,7 +20,7 @@
                               :incremental? (some? (System/getenv "INCREMENTAL"))
                               :store (str (Files/createTempDirectory "machines" (into-array FileAttribute [])))})
           host (e/open-host rt {:max-live 100})]
-      (try (binding [*host* host] (f)) (finally (e/close-host! host) (m/close-runtime! rt))))))
+      (try (binding [*host* host] (f)) (finally (try (e/close-host! host) (finally (m/close-runtime! rt))))))))
 
 (def here (System/getProperty "user.dir"))
 (def ^:dynamic *options* nil)
