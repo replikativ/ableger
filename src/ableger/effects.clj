@@ -14,11 +14,12 @@
    `:max-live` sandboxes run; beyond that, waiting ones are frozen and ended, and continue
    from there."
   (:require [clojure.data.json :as json]
-            [ableger.gvisor :as gvisor])
+            [ableger.backend :as backend])
   (:import [java.io ByteArrayOutputStream InputStream OutputStream]
            [java.lang.ref Cleaner Reference]
            [java.util LinkedHashMap]
-           [java.util.concurrent Executors ExecutorService ScheduledExecutorService Semaphore ThreadFactory TimeUnit]))
+           [java.util.concurrent.locks ReentrantReadWriteLock]
+           [java.util.concurrent ConcurrentHashMap Executors ExecutorService ScheduledExecutorService Semaphore ThreadFactory TimeUnit]))
 
 (deftype Continuation [host state])
 
@@ -28,11 +29,16 @@
   (reify ThreadFactory (newThread [_ r] (doto (Thread. ^Runnable r ^String name) (.setDaemon true)))))
 
 (defn open-host
-  "Runs programs on the gVisor runtime `rt`. `:max-live` sandboxes at most (64), `:parallel`
+  "Runs programs on a gVisor runtime or an ableger.backend/Backend. `:max-live` sandboxes at most (64), `:parallel`
    of them started or frozen at once (the number of processors)."
   ([rt] (open-host rt nil))
   ([rt {:keys [max-live parallel] :or {max-live 64 parallel (.availableProcessors (Runtime/getRuntime))}}]
-   {:rt rt :max-live max-live
+   (when-not (and (pos-int? max-live) (pos-int? parallel))
+     (throw (IllegalArgumentException. "Host limits must be positive integers")))
+   {:rt rt :backend (if (satisfies? backend/Backend rt) rt (backend/->GVisor rt))
+    :states (ConcurrentHashMap/newKeySet)
+    :gate (ReentrantReadWriteLock. true)
+    :max-live max-live
     :slots (Semaphore. max-live true) :starts (Semaphore. parallel true)
     :short (Object.)
     :waiting (LinkedHashMap.)                ; states with a sandbox that waits, longest waiting first
@@ -44,8 +50,14 @@
 
 (defn- count! [host k] (swap! (:counts host) update k inc))
 
-(defn close-host! [{:keys [^ExecutorService threads ^ExecutorService clock]}]
-  (.shutdownNow threads) (.shutdownNow clock) nil)
+;; Readers include starts and resumes between taking a machine and registering
+;; its next continuation. Close must leave the timer running until they finish.
+(defn- while-open [{:keys [^ReentrantReadWriteLock gate ^ExecutorService threads]} f]
+  (let [lock (.readLock gate)]
+    (.lock lock)
+    (try (when (.isShutdown threads) (throw (ex-info "Host is closed" {:type ::closed})))
+         (f)
+         (finally (.unlock lock)))))
 
 (defn- few-at-once [{:keys [^Semaphore starts]} f]
   (.acquire starts) (try (f) (finally (.release starts))))
@@ -55,31 +67,49 @@
 (defn- waits! [{:keys [^LinkedHashMap waiting]} state] (locking waiting (.put waiting state true)))
 (defn- waits-no-more! [{:keys [^LinkedHashMap waiting]} state] (locking waiting (.remove waiting state)))
 
-(defn- end! [{:keys [rt ^Semaphore slots]} live]
-  (try (gvisor/end! rt live) (finally (.release slots))))
+(defn- end! [{:keys [backend ^Semaphore slots]} live]
+  (try (backend/end! backend live) (finally (.release slots))))
 
 (defn- lost [] (ex-info "The program was ended while it waited" {:type ::lost}))
 
 (defn- frozen!
   "The machine of `state`, frozen now if it was not. Nil when it has none and no sandbox."
-  [{:keys [rt] :as host} state]
+  [{:keys [backend] :as host} state]
   (or (:machine @state)
       (when-let [live (:live @state)]
-        (when (gvisor/killed? rt (:id live))
+        (when (backend/resource-error backend live)
           (throw (lost)))
-        (let [machine (try (few-at-once host #(gvisor/freeze-live! rt live))
+        (let [machine (try (few-at-once host #(backend/freeze! backend live))
                            (catch clojure.lang.ExceptionInfo e
-                             (throw (if (or (not= ::gvisor/runtime (:type (ex-data e))) (gvisor/running? rt (:id live))) e (lost)))))]
+                             (throw (if (= :lost (::backend/reason (ex-data e))) (lost) e))))]
           (count! host :freezes)
           (swap! state assoc :machine machine)
           machine))))
 
-(defn- drop! [{:keys [rt] :as host} state]
+(defn- drop! [{:keys [backend] :as host} state]
   (locking state
     (waits-no-more! host state)
     (let [[{:keys [live machine]}] (reset-vals! state nil)]
-      (when live (end! host live))
-      (when machine (gvisor/discard! rt machine)))))
+      (try (when live (end! host live))
+           (finally
+             (try (when machine (backend/discard! backend machine))
+                  (finally (.remove ^java.util.Set (:states host) state))))))))
+
+(defn close-host!
+  "Wait for machine operations to finish and release all continuations, including
+   frozen ones. Stop submitting jobs before closing. The runtime stays open."
+  [{:keys [^ReentrantReadWriteLock gate ^ExecutorService threads ^ExecutorService clock states] :as host}]
+  (let [lock (.writeLock gate)]
+    (.lock lock)
+    (try
+      (.shutdown threads)
+      (.shutdown clock)
+      ;; A cleaner may already be dropping a state. Its monitor orders us
+      ;; after that cleanup. Timers may still be inside end! after I/O woke up.
+      (let [errors (mapv (fn [state] (try (drop! host state) nil (catch Exception e e))) (vec states))]
+        (.awaitTermination clock Long/MAX_VALUE TimeUnit/NANOSECONDS)
+        (when-let [error (some identity errors)] (throw error)))
+      (finally (.unlock lock)))))
 
 (defn- evict!
   "Freeze and end the sandbox that has waited longest. Whether there was one."
@@ -89,8 +119,11 @@
     (locking state
       (when-let [live (:live @state)]
         ;; one that has no room on the disk is lost: somebody else needs the sandbox
-        (try (frozen! host state) (catch clojure.lang.ExceptionInfo e
-                                    (if (#{::lost ::gvisor/no-disk} (:type (ex-data e))) (swap! state assoc :lost? true) (throw e))))
+        (try (frozen! host state)
+             (catch Exception e
+               (if (or (= ::lost (:type (ex-data e))) (= :no-disk (::backend/reason (ex-data e))))
+                 (swap! state assoc :lost? true)
+                 (do (waits! host state) (throw e)))))
         (swap! state dissoc :live)
         (end! host live)
         (count! host :evictions)))
@@ -123,6 +156,7 @@
 
 (defn- continuation [{:keys [^ExecutorService threads] :as host} state]
   (let [k (Continuation. host state)]
+    (.add ^java.util.Set (:states host) state)
     (.register cleaner k (fn [] (try (.execute threads #(drop! host state))
                                      (catch java.util.concurrent.RejectedExecutionException _))))
     k))
@@ -131,29 +165,27 @@
   "The continuation that `machine` was frozen from, see `machine`, for example in an earlier process.
    It owns the machine from now on."
   [host machine]
-  (continuation host (atom {:machine machine})))
+  (while-open host #(continuation host (atom {:machine machine}))))
 
 (defn- question!
   "Send `answer`, unless the program was just started, and wait for its next question."
-  [{:keys [^ScheduledExecutorService clock rt] :as host} live answer {:keys [ms limit] :or {ms 60000 limit 1000000}}]
+  [{:keys [^ScheduledExecutorService clock backend] :as host} live answer {:keys [ms limit] :or {ms 60000 limit 1000000}}]
   (let [late? (atom false) given? (atom false)
         end-it! #(when (compare-and-set! given? false true) (end! host live))
-        full #(ex-info "The program was ended: its account may not hold more memory" {:type ::gvisor/memory})
         alarm (.schedule clock ^Runnable #(do (reset! late? true) (end-it!)) (long ms) TimeUnit/MILLISECONDS)]
     (try
       (when answer
         (try (doto ^OutputStream (:in live) (.write (.getBytes (str (json/write-str answer) "\n") "UTF-8")) .flush)
              ;; it may have ended while it waited
              (catch java.io.IOException _
-               (throw (if (gvisor/killed? rt (:id live)) (full) (ex-info "The program had ended before it got the answer" {:type ::gone}))))))
+               (throw (or (backend/resource-error backend live) (ex-info "The program had ended before it got the answer" {:type ::gone}))))))
       (count! host :messages)
       (let [line (read-line! (:out live) limit)
             [op & args] (when line (json/read-str line))]
         (.cancel alarm false)
         (cond
-          (nil? op) (throw (if (gvisor/killed? rt (:id live))
-                             (full)
-                             (ex-info "The program ended without an answer" {:type ::ended})))
+          (nil? op) (throw (or (backend/resource-error backend live)
+                               (ex-info "The program ended without an answer" {:type ::ended})))
           (= "error" op) (throw (ex-info (str "The program failed: " (first args)) {:type ::program :trace (first args)}))
           (= "return" op) (do (end-it!) {:op op :args (vec args)})
           (not (compare-and-set! given? false true)) (throw (ex-info "late" {}))
@@ -172,24 +204,27 @@
        (catch Throwable e (.release slots) (throw e))))
 
 (defn start
-  "Start the program `:command`, see `ableger.gvisor/boot!`: its first question."
-  [{:keys [rt] :as host} opts]
-  (question! host (with-slot host #(gvisor/start-live! rt opts)) nil opts))
+  "Start a program with the backend's options and return its first question."
+  [{:keys [backend] :as host} opts]
+  (while-open host (fn [] (question! host (with-slot host #(backend/start! backend opts)) nil opts))))
 
 (defn- take!
   "A sandbox that stands at the continuation."
-  [{:keys [rt] :as host} state once?]
+  [{:keys [backend] :as host} state once?]
   (let [[live machine]
         (locking state
           (let [machine (if once? (:machine @state) (frozen! host state)) live (:live @state)]
             (when-not (or live machine)
               (throw (if (:lost? @state) (lost) (ex-info "This continuation was resumed with :once?, or discarded" {:type ::used}))))
-            (when live (waits-no-more! host state) (swap! state dissoc :live))
+            (when live
+              (waits-no-more! host state)
+              (swap! state dissoc :live)
+              (when-not machine (.remove ^java.util.Set (:states host) state)))
             [live machine]))]
     (if live
       live
       (do (count! host :copies)
-          (with-slot host #(gvisor/continue-live! rt machine))))))
+          (with-slot host #(backend/restore! backend machine))))))
 
 (defn resume
   "Answer the question that `k` waits with: the next one, or {:op \"return\" :args [value]}.
@@ -200,14 +235,16 @@
    (let [host (.-host k) state (.-state k)
          ask! #(question! host % (cond-> {:value value} seed (assoc :seed seed)) opts)]
      (try
-       (try (ask! (take! host state once?))
-            (catch clojure.lang.ExceptionInfo e
-              ;; its sandbox died while it waited. Nothing happened yet, so a copy can take the answer
-              (if (= ::gone (:type (ex-data e)))
-                (if-let [machine (:machine @state)]
-                  (ask! (with-slot host #(gvisor/continue-live! (:rt host) machine)))
-                  (throw (lost)))
-                (throw e))))
+       (while-open host
+                   (fn []
+                     (try (ask! (take! host state once?))
+                          (catch clojure.lang.ExceptionInfo e
+                  ;; A sandbox that died while waiting never saw the answer.
+                            (if (= ::gone (:type (ex-data e)))
+                              (if-let [machine (:machine @state)]
+                                (ask! (with-slot host #(backend/restore! (:backend host) machine)))
+                                (throw (lost)))
+                              (throw e))))))
        ;; until here its machine must not be collected
        (finally (Reference/reachabilityFence k))))))
 
@@ -228,7 +265,7 @@
   "The frozen machine of `k`, which lives as long as `k` can be reached."
   [^Continuation k]
   (let [state (.-state k)]
-    (or (try (locking state (frozen! (.-host k) state)) (finally (Reference/reachabilityFence k)))
+    (or (try (while-open (.-host k) #(locking state (frozen! (.-host k) state))) (finally (Reference/reachabilityFence k)))
         (throw (ex-info "This continuation was resumed with :once?, or discarded" {:type ::used})))))
 
 (defn freeze-soon!

@@ -76,7 +76,7 @@ workflows:
             parameters:
               gvisor: [simvisor, official]
           aliases: ":dvergr:konserve"
-          namespaces: ableger.gvisor-test ableger.effects-test ableger.shell-test ableger.archive-test ableger.dvergr-test
+          namespaces: ableger.gvisor-test ableger.backend-test ableger.effects-test ableger.shell-test ableger.archive-test ableger.dvergr-test
       - test:
           name: foerster
           gvisor: simvisor
