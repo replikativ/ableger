@@ -188,10 +188,20 @@
 
 (deftest what-an-account-uses-adds-up
   (let [spent #(get (m/spent *rt*) "busy" {:cpu-us 0 :byte-seconds 0})
-        seconds (fn [f] (let [{a :cpu-us} (spent)] (f) (/ (- (:cpu-us (spent)) a) 1e6)))
-        work "import time\nt=time.process_time()\nwhile time.process_time()-t<2: pass"
-        busy (boot "busy")]
-    (is (< 1.9 (seconds #(python busy work)) 6) "of a sandbox that has ended")
+        busy (boot "busy")
+        ;; A guest process clock may advance while its host thread is
+        ;; descheduled. Measure the work in the host account, like spent.
+        stat (io/file (System/getenv "CGROUP") "a-busy" "cpu.stat")
+        cpu #(if (.exists stat) (parse-long (second (re-find #"(?m)^usage_usec (\d+)" (slurp stat)))) 0)
+        work "import time\nt=time.process_time()\nwhile time.process_time()-t<1: pass"
+        work! (fn [previous]
+                (let [start (cpu) before (:cpu-us (spent))]
+                  (doseq [_ (range 8) :while (< (- (cpu) start) 2000000)]
+                    (is (zero? (:exit (python busy work)))))
+                  (let [low (cpu) total (:cpu-us (spent))]
+                    (is (< 1900000 (- total before) 6000000))
+                    (is (<= low (- total previous) (cpu))))))]
+    (testing "of a sandbox that has ended" (work! 0))
     (testing "memory counts for as long as it is held"
       (let [{a :byte-seconds} (spent)
             _ (python busy (str (take-mb 200) "; import time; time.sleep(4)"))
@@ -204,7 +214,7 @@
           (is (every? #(<= (% before) (% closed)) [:cpu-us :byte-seconds]))
           (is (< (- (:cpu-us closed) (:cpu-us before)) 1000000))
           (is (= closed (spent)))
-          (is (< 1.9 (seconds #(python busy work)) 6))
+          (work! (:cpu-us closed))
           (is (< (:cpu-us closed) (:cpu-us (spent)))))))
     (is (pos? (get (m/disk-by-account *rt*) "busy")))
     (m/close-account! *rt* "busy")))
