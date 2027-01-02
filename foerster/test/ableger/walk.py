@@ -6,10 +6,12 @@ from machine import factor, flip, normal, observe, perform, run, sample
 DATA = [0.8, 1.9, 2.7, 4.1]
 
 
-def walk():
+def walk(host_finish=False):
     x = 0.0
     for i, y in enumerate(DATA):
         x = sample(normal(x, 1.0), f"x{i}")
+        if host_finish and i == len(DATA) - 1:
+            return [x, y, f"y{i}"]
         observe(normal(x, 0.5), y, f"y{i}")
     return x
 
@@ -60,4 +62,4 @@ def box():
     return x
 
 
-run({"box": box, "own": own, "asked": asked, "walk": walk, "depth": depth, "likelihood": likelihood}[sys.argv[1]])
+run({"box": box, "own": own, "asked": asked, "walk": walk, "finish": lambda: walk(True), "depth": depth, "likelihood": likelihood}[sys.argv[1]])

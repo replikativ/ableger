@@ -50,6 +50,33 @@
 (defn report [what t r]
   (println what "secs" (format "%.2f" (/ (- (System/nanoTime) t) 1e9)) "mean" (format "%.3f" (mean r)) (e/counts *host*)))
 
+(defn walk-model
+  "If the guest returns everything needed for the last observation, the last
+   resampling step can fork just the value in Spindel."
+  [finish?]
+  (let [guest (mf/model (program (if finish? "finish" "walk")))]
+    (if finish?
+      (fn []
+        (sp/task
+         (let [[x y id] (sp/await (guest))]
+           (observe (dist/normal x 0.5) y :id id)
+           x)))
+      guest)))
+
+(deftest finishing-in-the-host
+  (let [n 8
+        run (fn [finish? threshold]
+              (let [before (:messages (e/counts *host*))
+                    r (infer! infer/smc-infer (walk-model finish?) n {:seed 1 :resample-threshold threshold})]
+                {:messages (- (:messages (e/counts *host*)) before)
+                 :values (mapv measure/get-value (measure/get-contexts r))
+                 :weights (vec (measure/get-log-weights r))
+                 :evidence (measure/log-marginal r)}))]
+    (doseq [threshold [0.0 ##Inf]]
+      (let [guest (run false threshold) host (run true threshold)]
+        (is (= (dissoc guest :messages) (dissoc host :messages)))
+        (is (= n (- (:messages guest) (:messages host))))))))
+
 (deftest smc-on-a-walk
   (let [[m _ l] (exact-walk [0.8 1.9 2.7 4.1]) start (program "walk") t (System/nanoTime)
         r (infer! infer/smc-infer (mf/model start) 100 {:seed 1 :resample-threshold ##Inf})]

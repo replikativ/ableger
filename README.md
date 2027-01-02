@@ -168,8 +168,35 @@ questions. Give ids where the control flow depends on earlier choices: methods t
 keep the others, such as Metropolis-Hastings, find the others by their addresses.
 
 The inference decides what is copied. A particle that goes on in its own world, from a site
-the method did not keep, continues its sandbox. SMC freezes only ancestors with several
-children; Metropolis-Hastings freezes the choices it may return to.
+the method did not keep, continues its sandbox. SMC can freeze an ancestor selected several times.
+A live limit can also force a waiting program to be saved. Metropolis-Hastings
+keeps the choices it may return to.
+
+### Finish a particle without restoring a process
+
+The [Python walk](foerster/test/ableger/walk.py) normally asks the host to score its
+last observation and waits for permission to return `x`. Resampling can then
+restore an entire sandbox just to get that number. When the guest has finished
+all its work, it can return `[x, y, id]` instead. The host scores the same
+observation at the same site. Only the Clojure continuation has to cross the
+last resampling step.
+
+```clojure
+;; guest is (ableger.foerster/model question) for the "finish" variant.
+(fn []
+  (sp/task
+   (let [[x y id] (sp/await (guest))]
+     (observe (dist/normal x 0.5) y :id id)
+     x)))
+```
+
+Use this when the final score and result depend only on values the program can
+return. Keep the guest continuation if it still has to do work after the
+observation. The [paired test](foerster/test/ableger/foerster_test.clj) checks
+the particle values, weights and log evidence with resampling at every
+observation and with resampling disabled.
+
+### Other inference methods
 
 SMCP3 steps (`:anchors :all :smcp3 {:forward … :backward …}`) rerun the program from the
 earliest choice that they change. A core set (`foerster.inference.scmc`) can hold programs as
@@ -297,3 +324,42 @@ as a version of its own.
 ## License
 
 Apache License 2.0, see `LICENSE`.
+
+### Measure the cost of a copy
+
+Use the Docker setup above with cgroup v2, a kernel with `memory.peak` and an
+incremental simVisor build. For the measured configuration use the
+[20261231.0-simvisor.1 archive](https://github.com/replikativ/simvisor/releases/tag/release-20261231.0-simvisor.1)
+and set `RUNSC_DIR` to its unpacked directory and `JDK` to a JDK 25 or 27 home.
+The [driver](dev/footprint.clj) runs one trial
+per fresh container so the peak resets. With the default settings it runs
+24 particles on seed 0 and requests resampling at every observation.
+
+```sh
+clojure -P -A:test:foerster
+export ALIASES=:foerster INCREMENTAL=1 CPUS=3 MEM=4g HEAP=512m SECS=480
+for trial in sleep python native guest host; do
+  dev/run.sh "$PWD/dev/footprint.clj" -e TRIAL="$trial" -e N=24 -e LIVE=12 -e SEED=0
+done
+```
+
+If the JDK links to configuration outside its directory, append a read-only
+mount of that directory to the Docker options after the script name.
+For example, use `-v /etc/java-27-openjdk:/etc/java-27-openjdk:ro`.
+
+* `sleep` and `python` keep an original process running, save it and restore
+  eight idle copies. Python waits at its first sample. The driver reports
+  the change in the machines cgroup's `memory.current` divided by eight.
+  This measures the marginal cost of idle copies under these settings.
+* `native` runs the same walk entirely in Clojure. `guest` runs the original
+  Python walk. `host` finishes the last observation in Clojure. Compare
+  `:mean` and `:log-evidence` with the same seed. Change `LIVE` to test how
+  often the host must save waiting programs to make space.
+* `:peak-bytes` is the peak charge of the machines cgroup including cache.
+  `:container-peak-bytes` covers the whole test container including JVM
+  startup. These peaks can occur at different times. Do not subtract them
+  or divide either by the number of particles to estimate an idle copy.
+* `:total-bytes` sums new image file lengths across all successful freezes,
+  including metadata and the first full checkpoint. It counts images even
+  if deleted later and excludes hard links to earlier layers. Measure
+  device writes and retained storage separately.
