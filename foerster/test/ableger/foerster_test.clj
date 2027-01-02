@@ -66,16 +66,20 @@
 (deftest finishing-in-the-host
   (let [n 8
         run (fn [finish? threshold]
-              (let [before (:messages (e/counts *host*))
+              (let [before (e/counts *host*)
                     r (infer! infer/smc-infer (walk-model finish?) n {:seed 1 :resample-threshold threshold})]
-                {:messages (- (:messages (e/counts *host*)) before)
+                {:cost (merge-with - (e/counts *host*) before)
                  :values (mapv measure/get-value (measure/get-contexts r))
                  :weights (vec (measure/get-log-weights r))
                  :evidence (measure/log-marginal r)}))]
     (doseq [threshold [0.0 ##Inf]]
       (let [guest (run false threshold) host (run true threshold)]
-        (is (= (dissoc guest :messages) (dissoc host :messages)))
-        (is (= n (- (:messages guest) (:messages host))))))))
+        (is (= (dissoc guest :cost) (dissoc host :cost)))
+        (is (= n (- (:messages (:cost guest)) (:messages (:cost host)))))
+        ;; The fixture has room for every particle. With this seed several
+        ;; descendants of the final observation would have to resume Python.
+        (when (= threshold ##Inf)
+          (is (< (:copies (:cost host)) (:copies (:cost guest)))))))))
 
 (deftest smc-on-a-walk
   (let [[m _ l] (exact-walk [0.8 1.9 2.7 4.1]) start (program "walk") t (System/nanoTime)

@@ -76,6 +76,8 @@
             (dotimes [_ 8] (swap! live conj (m/continue-live! rt snap)))
             (Thread/sleep 250)
             (let [after (memory "memory.current")]
+              (when-not (every? #(m/running? rt (:id %)) @live)
+                (throw (ex-info "An idle sandbox exited during measurement" {})))
               (prn {:guest (first (:command opts)) :root before :with-eight after
                     :bytes-per-copy (/ (- after before) 8.0)})))
           (finally (m/discard! rt snap))))
