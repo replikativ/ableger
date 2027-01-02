@@ -321,10 +321,6 @@ Without `INCREMENTAL` they run on an official gVisor too. `dev/run.sh` runs a sc
 `clojure -M:ffix` formats the code. CI tests every pull request, and publishes every commit on `main`
 as a version of its own.
 
-## License
-
-Apache License 2.0, see `LICENSE`.
-
 ### Measure the cost of a copy
 
 Use the Docker setup above with cgroup v2, a kernel with `memory.peak` and an
@@ -363,3 +359,12 @@ For example, use `-v /etc/java-27-openjdk:/etc/java-27-openjdk:ro`.
   including metadata and the first full checkpoint. It counts images even
   if deleted later and excludes hard links to earlier layers. Measure
   device writes and retained storage separately.
+
+To measure just the initial split, try `guest` with `LIVE=24` and `N=24`
+and change `:resample-threshold ##Inf` to `:resample-threshold 0.0` in
+the driver. Check for zero evictions and one freeze. This control runs
+importance sampling. It can give a different estimate on the same seed.
+
+## License
+
+Apache License 2.0, see `LICENSE`.
